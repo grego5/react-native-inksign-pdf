@@ -37,7 +37,7 @@ $metadataObject = Get-Content -Raw $metadataPath | ConvertFrom-Json
 if ($metadataObject.abi -ne $Abi) {
     throw "Metadata ABI '$($metadataObject.abi)' does not match '$Abi'."
 }
-if ([int]$metadataObject.apiVersion -ne 8) {
+if ([int]$metadataObject.apiVersion -ne 10) {
     throw "Unsupported ink-engine API version '$($metadataObject.apiVersion)'."
 }
 if (-not [string]::IsNullOrWhiteSpace($ExpectedSourceRevision) -and

@@ -119,6 +119,33 @@ final class InkSignViewStabilizationTests: XCTestCase, InkSignViewTestSupport {
       matches: page.history.content.drawing.transformed(using: try XCTUnwrap(view.pageToOverlayTransform)))
   }
 
+  func testCancelClearsLiveInkWhenTheCommittedRevisionIsUnchanged() throws {
+    let fixture = makeFixture(pageCount: 1)
+    defer { fixture.view.dispose(); fixture.window.isHidden = true }
+    let view = fixture.view
+    _ = try view.setMode(mode: .ink, options: nil)
+    let canvas = view.canvasView
+    let page = try XCTUnwrap(view.viewerDocument?.activePage)
+    let context = InkSignPdfCorePageContext(generation: view.documentCoordinator.generation, pageID: page.id)
+    let committed = sampleDrawing()
+    XCTAssertTrue(try view.documentCore.commitDrawing(committed,
+      replacing: page.history.content.drawing, context: context))
+    // The installed committed drawing is now known to be on the canvas.
+    view.installCommittedDrawing()
+    let revision = page.history.revision
+    let transform = try XCTUnwrap(view.pageToOverlayTransform)
+
+    view.canvasViewDidBeginUsingTool(canvas)
+    canvas.isInstallingDrawing = true
+    canvas.drawing = PKDrawing(strokes: canvas.drawing.strokes +
+      sampleDrawing().transformed(using: transform).strokes)
+    canvas.isInstallingDrawing = false
+    view.cancelActiveStroke()
+
+    XCTAssertEqual(page.history.revision, revision)
+    assertDrawingGeometry(canvas.drawing, matches: committed.transformed(using: transform))
+  }
+
   /// Cancellation restores visible stroke content, not an opaque archive encoding.
   private func assertDrawingGeometry(_ actual: PKDrawing, matches expected: PKDrawing,
                                      file: StaticString = #filePath, line: UInt = #line) {

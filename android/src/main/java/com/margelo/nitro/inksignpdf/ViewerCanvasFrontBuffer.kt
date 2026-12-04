@@ -35,11 +35,10 @@ internal fun ViewerCanvas.submitFrontBufferUpdate(): Boolean {
       viewHeight = viewHeight,
       color = pen.color,
       dirtyRegionOverride = pendingFrontBufferDirtyRegion,
+      eventAgeAtDeliveryMillis = eventAgeAtDeliveryMillis,
+      submitRequestedAtNanos = InkPerfetto.nowNanos(),
     )
-  }.copy(
-    eventAgeAtDeliveryMillis = eventAgeAtDeliveryMillis,
-    submitRequestedAtNanos = InkPerfetto.nowNanos(),
-  )
+  }
   dirtyRegionAreaPixels +=
     (request.dirtyRegion.right - request.dirtyRegion.left).toLong() *
       (request.dirtyRegion.bottom - request.dirtyRegion.top).toLong()
@@ -64,6 +63,7 @@ internal fun ViewerCanvas.submitFrontBufferUpdate(): Boolean {
       newlyStable = null,
     )
   }
+  if (!InkPerfetto.isEnabled) return accepted
   InkPerfetto.counter("InkSign front-buffer changed events", changedEventCount)
   InkPerfetto.counter("InkSign front-buffer incremental requests", incrementalRequestCount)
   InkPerfetto.counter("InkSign front-buffer accepted requests", acceptedRequestCount)
@@ -113,7 +113,7 @@ internal fun ViewerCanvas.cancelActiveStroke(
   if (wasActive) {
     activePointerId = ViewerCanvas.noPointer
     activeToolType = MotionEvent.TOOL_TYPE_UNKNOWN
-    latestRealEventTimeMillis = null
+    parent?.requestDisallowInterceptTouchEvent(false)
     inkEngine.cancel()
     traceRecorder.cancel()
     clearActivePresentation()

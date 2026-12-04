@@ -660,14 +660,15 @@ class ViewerCanvasTest {
       dispatch(motionEvent(MotionEvent.ACTION_MOVE, 160.0f, 150.0f, 1_010L))
 
       val predictionRequest = harness.frontBuffer.requests.last()
+      assertTrue(predictionRequest.realPathCount > 0)
       assertTrue(predictionRequest.predictionPathCount > 0)
-      assertEquals(0, predictionRequest.realPathCount)
-      assertTrue(predictionRequest.paths.none {
-        it.role == LowLatencyInkPathRole.REAL
-      })
-      assertTrue(predictionRequest.paths.any {
+      val firstPredictionIndex = predictionRequest.paths.indexOfFirst {
         it.role == LowLatencyInkPathRole.PREDICTION
-      })
+      }
+      val lastRealIndex = predictionRequest.paths.indexOfLast {
+        it.role == LowLatencyInkPathRole.REAL
+      }
+      assertTrue(lastRealIndex >= 0 && firstPredictionIndex > lastRealIndex)
 
       dispatch(motionEvent(MotionEvent.ACTION_MOVE, 170.0f, 150.0f, 1_020L))
       val clearedPredictionRequest = harness.frontBuffer.requests.last()
@@ -832,8 +833,6 @@ class ViewerCanvasTest {
       assertFalse(beforeDelayedAcknowledgement.frontBufferOwnsActiveInk)
       assertEquals(0, beforeDelayedAcknowledgement.retainedCommittedContourCount)
       assertEquals(0, beforeDelayedAcknowledgement.retainedPredictionContourCount)
-      assertEquals(0L, beforeDelayedAcknowledgement.stableBoundarySubmitted)
-      assertEquals(0L, beforeDelayedAcknowledgement.stableBoundaryAcknowledged)
 
       val delayedIndex = harness.frontBuffer.queuedAcknowledgements.indexOfFirst { true }
       assertTrue(
@@ -852,8 +851,6 @@ class ViewerCanvasTest {
       assertFalse(afterDelayedAcknowledgement.frontBufferOwnsActiveInk)
       assertEquals(0, afterDelayedAcknowledgement.retainedCommittedContourCount)
       assertEquals(0, afterDelayedAcknowledgement.retainedPredictionContourCount)
-      assertEquals(0L, afterDelayedAcknowledgement.stableBoundarySubmitted)
-      assertEquals(0L, afterDelayedAcknowledgement.stableBoundaryAcknowledged)
       assertEquals(1, harness.surface.completedPagesSnapshot().first().strokes.size)
       assertEquals(1, harness.frontBuffer.handoffRequests.size)
       assertNotInProgress(harness.engine, 280.0, 150.0, 3.500)
@@ -941,6 +938,50 @@ class ViewerCanvasTest {
   }
 
   @Test
+  fun cancelledNonActivePointerDoesNotCancelTheActiveStroke() {
+    harness.runOnMain {
+      harness.surface.setEditMode(true)
+      fun stylusAndPalm(action: Int, stylusX: Float, time: Long, flags: Int = 0): MotionEvent {
+        val properties = arrayOf(
+          MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_STYLUS },
+          MotionEvent.PointerProperties().apply { id = 1; toolType = MotionEvent.TOOL_TYPE_FINGER },
+        )
+        val coordinates = arrayOf(
+          stylusCoordinates(stylusX, 150.0f, 0.5f, 0.0f, 0.0f),
+          stylusCoordinates(300.0f, 300.0f, 1.0f, 0.0f, 0.0f),
+        )
+        return MotionEvent.obtain(1_000L, time, action, 2, properties, coordinates,
+          0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN or InputDevice.SOURCE_STYLUS, flags)
+      }
+      val palmIndex = 1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT
+      dispatch(motionEvent(MotionEvent.ACTION_DOWN, 150.0f, 150.0f, 1_000L, MotionEvent.TOOL_TYPE_STYLUS))
+      dispatch(stylusAndPalm(MotionEvent.ACTION_POINTER_DOWN or palmIndex, 160.0f, 1_010L))
+      dispatch(stylusAndPalm(MotionEvent.ACTION_POINTER_UP or palmIndex, 170.0f, 1_020L,
+        flags = MotionEvent.FLAG_CANCELED))
+      assertTrue(harness.surface.presentationDiagnostics().frontBufferOwnsActiveInk)
+      dispatch(motionEvent(MotionEvent.ACTION_MOVE, 180.0f, 150.0f, 1_030L, MotionEvent.TOOL_TYPE_STYLUS))
+      dispatch(motionEvent(MotionEvent.ACTION_UP, 190.0f, 150.0f, 1_040L, MotionEvent.TOOL_TYPE_STYLUS))
+
+      assertEquals(1, harness.surface.completedPagesSnapshot().first().strokes.size)
+    }
+  }
+
+  @Test
+  fun repeatedFingerMoveSamplesDoNotCancelTheStroke() {
+    harness.runOnMain {
+      harness.surface.setEditMode(true)
+      dispatch(downEvent(150.0f, 150.0f, 1_000L))
+      dispatch(motionEvent(MotionEvent.ACTION_MOVE, 150.0f, 150.0f, 1_000L))
+      dispatch(motionEvent(MotionEvent.ACTION_MOVE, 170.0f, 150.0f, 1_010L))
+      dispatch(motionEvent(MotionEvent.ACTION_MOVE, 170.0f, 150.0f, 1_010L))
+      assertTrue(harness.surface.presentationDiagnostics().frontBufferOwnsActiveInk)
+      dispatch(upEvent(170.0f, 150.0f, 1_010L))
+
+      assertEquals(1, harness.surface.completedPagesSnapshot().first().strokes.size)
+    }
+  }
+
+  @Test
   fun predictionReplacementDirtyRegionIncludesTheOldPrediction() {
     harness.runOnMain {
       harness.surface.setEditMode(true)
@@ -1004,8 +1045,6 @@ class ViewerCanvasTest {
       assertFalse(diagnostics.frontBufferOwnsActiveInk)
       assertEquals(0, diagnostics.retainedCommittedContourCount)
       assertEquals(0, diagnostics.retainedPredictionContourCount)
-      assertEquals(0L, diagnostics.stableBoundarySubmitted)
-      assertEquals(0L, diagnostics.stableBoundaryAcknowledged)
       assertEquals(2, diagnostics.lastCancellationReason)
       assertEquals(0, harness.surface.completedPagesSnapshot().first().strokes.size)
       assertNotInProgress(harness.engine, 180.0, 150.0, 1.030)
@@ -1312,7 +1351,6 @@ class ViewerCanvasTest {
         val acknowledgement = LowLatencyInkPresentationAcknowledgement(
           generation = update.generation,
           sequence = update.sequence,
-          stableBoundary = update.stableBoundary,
         )
         if (acknowledgeImmediately) acknowledgementListener(acknowledgement)
         else queuedAcknowledgements += acknowledgement

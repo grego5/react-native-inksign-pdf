@@ -4,8 +4,8 @@
 #include "upstream/UpstreamStrokeOutput.hpp"
 
 #include "absl/types/span.h"
-#include "ink/strokes/primitives/brush_tip_extruder.h"
-#include "ink/strokes/primitives/stroke_vertex.h"
+#include "ink/strokes/internal/brush_tip_extruder.h"
+#include "ink/strokes/internal/stroke_vertex.h"
 
 #include <cmath>
 #include <cstddef>
@@ -79,20 +79,23 @@ void requireSameGeometry(const UpstreamStrokeGeometry& first,
 void checkStateShape(
     const std::vector<ModeledPoint>& points,
     std::span<const UpstreamStrokeGeometry::BrushTipState> upstream) {
-  const std::size_t sourceStart = points.size() - upstream.size();
-  for (std::size_t index = 0; index < upstream.size(); ++index) {
-    const auto& tip = upstream[index];
-    CHECK(tip.position.x == static_cast<float>(points[sourceStart + index].point.x));
-    CHECK(tip.position.y == static_cast<float>(points[sourceStart + index].point.y));
+  // Tapered segments carry interpolated states, so states are not 1:1 with
+  // points: check the round-tip shape of every state and that the span ends
+  // at the last modeled point.
+  CHECK(!points.empty());
+  CHECK(!upstream.empty());
+  if (points.empty() || upstream.empty()) return;
+  for (const auto& tip : upstream) {
     CHECK(tip.height == tip.width);
     CHECK(tip.corner_rounding == 1.0f);
     CHECK(tip.rotation == ink::Angle{});
     CHECK(tip.slant == ink::Angle{});
     CHECK(tip.pinch == 0.0f);
-    if (sourceStart + index < points.size())
-      CHECK(tip.position.x ==
-            static_cast<float>(points[sourceStart + index].point.x));
   }
+  CHECK(upstream.back().position.x ==
+        static_cast<float>(points.back().point.x));
+  CHECK(upstream.back().position.y ==
+        static_cast<float>(points.back().point.y));
 }
 
 void testPolicyProducesUpstreamStates() {
@@ -108,8 +111,8 @@ void testPolicyProducesUpstreamStates() {
   const auto modeled = modeledInputs(real);
 
   const auto update = brush.update({modeled, 0, 2, 900.0}, stats);
-  CHECK(update.newFixedUpstreamStates.size() == 1);
-  CHECK(update.volatileUpstreamStates.size() == real.size() - 1);
+  CHECK(update.newFixedUpstreamStates.size() == 2);
+  CHECK(update.volatileUpstreamStates.size() >= real.size() - 2);
   CHECK(update.newFixedUpstreamStates.front().position.x == 0.0f);
   checkStateShape(brush.modeledPoints(), update.volatileUpstreamStates);
 
@@ -137,8 +140,8 @@ void testUpstreamRollbackAndPredictionSplit() {
       state(45.0, 700.0, 0.02, 2), state(75.0, 900.0, 0.03, 3)};
   auto modeled = modeledInputs(real);
   auto live = brush.update({modeled, 0, 3, 900.0}, stats);
-  CHECK(live.newFixedUpstreamStates.size() == 2);
-  CHECK(live.volatileUpstreamStates.size() == 2);
+  CHECK(live.newFixedUpstreamStates.size() == 3);
+  CHECK(live.volatileUpstreamStates.size() >= 1);
 
   UpstreamStrokeGeometry geometry;
   geometry.start(0.1f, 1.0f);
@@ -162,8 +165,11 @@ void testUpstreamRollbackAndPredictionSplit() {
   predicted.predicted = true;
   const auto preview = brush.predict(std::span(&predicted, 1));
   CHECK(preview.newFixedUpstreamStates.empty());
-  CHECK(preview.volatileUpstreamStates.size() == 3);
-  CHECK(preview.volatileUpstreamStates.front().position.x == 45.0f);
+  CHECK(preview.volatileUpstreamStates.size() >= 2);
+  // The segment from the last fixed tip (x = 45) enters the taper, so its
+  // sub-states lead the replaceable tail, exactly as in a live update.
+  CHECK(preview.volatileUpstreamStates.front().position.x > 45.0f);
+  CHECK(preview.volatileUpstreamStates.front().position.x <= 75.0f);
   CHECK(preview.volatileUpstreamStates.back().position.x == 95.0f);
   CHECK(brush.modeledPoints().size() == before.size());
   CHECK(brush.modeledPoints().front().radius == before.front().radius);
@@ -178,8 +184,9 @@ void testUpstreamRollbackAndPredictionSplit() {
   const auto revisedPreview =
       brush.predict(std::span(&revisedPrediction, 1));
   CHECK(revisedPreview.newFixedUpstreamStates.empty());
-  CHECK(revisedPreview.volatileUpstreamStates.size() == 3);
-  CHECK(revisedPreview.volatileUpstreamStates.front().position.x == 45.0f);
+  CHECK(revisedPreview.volatileUpstreamStates.size() >= 2);
+  CHECK(revisedPreview.volatileUpstreamStates.front().position.x > 45.0f);
+  CHECK(revisedPreview.volatileUpstreamStates.front().position.x <= 75.0f);
   CHECK(revisedPreview.volatileUpstreamStates.back().position.x == 100.0f);
   geometry.extend({}, revisedPreview.volatileUpstreamStates);
 
@@ -190,12 +197,13 @@ void testUpstreamRollbackAndPredictionSplit() {
   modeled = modeledInputs(real);
   const auto replacement = brush.update({modeled, 3, 3, 600.0}, stats);
   CHECK(replacement.newFixedUpstreamStates.empty());
-  CHECK(replacement.volatileUpstreamStates.size() == 2);
+  CHECK(replacement.volatileUpstreamStates.size() >= 1);
   geometry.extend(replacement.newFixedUpstreamStates,
                   replacement.volatileUpstreamStates);
 
   const auto finished = brush.finish(
       {modeled, modeled.size(), modeled.size(), 600.0}, stats);
+  if (finished.restartUpstream) geometry.reset();
   geometry.extend(finished.newFixedUpstreamStates,
                   finished.volatileUpstreamStates);
   CHECK(finished.volatileUpstreamStates.back().width > 0.0f);
@@ -213,6 +221,7 @@ void testUpstreamRollbackAndPredictionSplit() {
                         authoritativeUpdate.volatileUpstreamStates);
   const auto authoritativeFinish = authoritative.finish(
       {modeled, modeled.size(), modeled.size(), 600.0}, authoritativeStats);
+  if (authoritativeFinish.restartUpstream) reconstructed.reset();
   reconstructed.extend(authoritativeFinish.newFixedUpstreamStates,
                        authoritativeFinish.volatileUpstreamStates);
   requireSameGeometry(geometry, reconstructed);
@@ -259,9 +268,9 @@ void testUpstreamBehaviorBranches() {
   const auto zeroTravelUpdate =
       brush.update({modeledZeroTravel, 0, modeledZeroTravel.size(), 0.0}, stats);
   CHECK(brush.modeledPoints().size() == 2);
-  CHECK(zeroTravelUpdate.volatileUpstreamStates.size() == 2);
-  CHECK(zeroTravelUpdate.volatileUpstreamStates[0].position.x ==
-        zeroTravelUpdate.volatileUpstreamStates[1].position.x);
+  CHECK(zeroTravelUpdate.newFixedUpstreamStates.size() == 2);
+  CHECK(zeroTravelUpdate.newFixedUpstreamStates[0].position.x ==
+        zeroTravelUpdate.newFixedUpstreamStates[1].position.x);
 
   UpstreamStrokeGeometry stationary;
   stationary.start(0.1f, 1.0f);
@@ -287,7 +296,7 @@ void testUpstreamBehaviorBranches() {
   const auto modeledMoving = modeledInputs(moving);
   const auto movingUpdate =
       brush.finish({modeledMoving, 0, modeledMoving.size(), 500.0}, stats);
-  CHECK(movingUpdate.volatileUpstreamStates.size() == moving.size());
+  CHECK(movingUpdate.styledStates.size() == moving.size());
   CHECK(movingUpdate.volatileUpstreamStates.front().position.x == 3.0f);
   CHECK(movingUpdate.volatileUpstreamStates.back().width > 0.0f);
 
@@ -300,8 +309,10 @@ void testUpstreamBehaviorBranches() {
   const auto modeledTapered = modeledInputs(tapered);
   const auto taperedUpdate =
       brush.finish({modeledTapered, 0, modeledTapered.size(), 960.0}, stats);
+  // One styled tip per point; tapered segments add interpolated states.
+  CHECK(taperedUpdate.styledStates.size() == tapered.size());
   CHECK(taperedUpdate.newFixedUpstreamStates.size() +
-            taperedUpdate.volatileUpstreamStates.size() ==
+            taperedUpdate.volatileUpstreamStates.size() >=
         tapered.size());
   CHECK(taperedUpdate.volatileUpstreamStates.back().width > 0.0f);
 

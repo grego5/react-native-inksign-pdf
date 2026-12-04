@@ -8,7 +8,9 @@ param(
     [string]$Abi = "arm64-v8a",
     [switch]$TileBenchmark,
     [switch]$AllDevices,
-    [switch]$RefreshDependencies
+    [switch]$RefreshDependencies,
+    # Compile core/ink-engine from this checkout instead of the pinned release archive.
+    [switch]$SourceInkEngine
 )
 
 Set-StrictMode -Version Latest
@@ -306,6 +308,9 @@ if ($null -ne $gradle.UserHome) {
 $gradleArguments += @("-p", $androidProject)
 if ($Mode -eq "build" -or $Mode -eq "connected") {
     $gradleArguments += "-PreactNativeArchitectures=$Abi"
+}
+if ($SourceInkEngine) {
+    $gradleArguments += "-PReactNativeInkSignPdf_useSourceInkEngine=true"
 }
 if ($Mode -eq "jvm") {
     $gradleArguments += "${moduleProject}:testDebugUnitTest"

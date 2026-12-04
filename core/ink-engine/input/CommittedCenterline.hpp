@@ -12,6 +12,7 @@ namespace margelo::nitro::inksignpdf::detail {
 
 struct CommittedCenterlineConfig {
   double smoothing = 0.0;
+  double logicalDisplayUnitsPerPageUnit = 1.0;
 };
 
 struct CommittedCenterlineUpdate {
@@ -23,6 +24,10 @@ struct CommittedCenterlineUpdate {
   std::size_t stableInputCount = 0;
   std::span<const CurrentInkModeledInput> modeledRealInputs;
   std::vector<CenterlineState> predictedSuffix;
+  // The latest real modeled state, in the same absolute clock as
+  // `predictedSuffix`; the base that predicted leads are measured from.
+  // Empty when no prediction was evaluated.
+  std::optional<CenterlineState> predictionBase;
 };
 
 class CommittedCenterline {

@@ -237,6 +237,110 @@ int main() {
   const auto work512 = incrementalWork(512);
   CHECK(work512 < work256 * 3);
 
+  // A 360 Hz pen moving at 1 page unit per 3 ms. Android repeats the last
+  // position in ACTION_UP; the lift gap decides whether it is a lift or a
+  // held pen.
+  constexpr double flickSpeed = 1.0 / 0.003;
+  auto flick = [](double upGap, int stationaryMoves) {
+    CurrentInkInputModeler modeler(0.4);
+    modeler.start();
+    std::vector<CurrentInkRawInput> inputs;
+    for (int index = 0; index < 40; ++index)
+      inputs.push_back(raw2(index * 0.003, index * 1.0, 0.0));
+    for (int index = 1; index <= stationaryMoves; ++index)
+      inputs.push_back(raw2(39 * 0.003 + index * 0.003, 39.0, 0.0));
+    for (const auto& input : inputs)
+      modeler.extend(std::span<const CurrentInkRawInput>(&input, 1),
+                     input.elapsedTime, false);
+    const CurrentInkRawInput up =
+        raw2(inputs.back().elapsedTime + upGap, 39.0, 0.0);
+    modeler.extend(std::span<const CurrentInkRawInput>(&up, 1),
+                   up.elapsedTime, true);
+    return modeler;
+  };
+  {
+    // A lift 3 ms after the last move keeps the lift-off speed: the repeat
+    // is not averaged into the window as a stop.
+    const auto lifted = flick(0.003, 0);
+    const double liftSpeed = length(lifted.lastRealMovingVelocity());
+    CHECK(liftSpeed > flickSpeed * 0.9);
+    CHECK(length(lifted.modeledInputs().back().state.velocity) >
+          flickSpeed * 0.9);
+    CHECK(lifted.modeledInputs().back().state.position.x == 39.0);
+    CHECK(lifted.state().stableInputCount == lifted.state().realInputCount);
+    CHECK(lifted.state().completeElapsedTime >= 39 * 0.003 + 0.003);
+
+    // The same repeat after an 80 ms hold is a stopped pen.
+    const auto held = flick(0.08, 0);
+    CHECK(length(held.lastRealMovingVelocity()) < flickSpeed * 0.05);
+    CHECK(held.modeledInputs().back().state.position.x == 39.0);
+    CHECK(held.modeledInputs().back().state.time == 39 * 0.003 + 0.08);
+
+    // Stationary moves for 24 ms before a prompt lift also end near zero.
+    const auto stopped = flick(0.003, 8);
+    CHECK(length(stopped.lastRealMovingVelocity()) < flickSpeed * 0.05);
+    CHECK(stopped.modeledInputs().back().state.position.x == 39.0);
+  }
+
+  {
+    // At 4 display units per page unit, smoothed sub-pixel steps of 0.02 page
+    // with 0.01 cross-track jitter merge into display-scale states. Zero
+    // smoothing keeps every raw position.
+    constexpr double displayScale = 4.0;
+    std::vector<CurrentInkRawInput> jitter;
+    for (int index = 0; index < 120; ++index) {
+      CurrentInkRawInput input = raw2(index / 360.0, index * 0.02,
+                                      index % 2 == 0 ? 0.0 : 0.01);
+      input.rawSourceIndex = static_cast<std::size_t>(index);
+      jitter.push_back(input);
+    }
+    CurrentInkInputModeler incremental(0.4, displayScale);
+    incremental.start();
+    std::size_t previousStable = 0;
+    for (const auto& input : jitter) {
+      incremental.extend(std::span<const CurrentInkRawInput>(&input, 1),
+                         input.elapsedTime, false);
+      CHECK(incremental.state().stableInputCount >= previousStable);
+      previousStable = incremental.state().stableInputCount;
+    }
+    incremental.extend({}, jitter.back().elapsedTime, true);
+    const auto& merged = incremental.modeledInputs();
+    CHECK(merged.size() * 2 < jitter.size());
+    CHECK(merged.back().state.position.x == jitter.back().position.x);
+    CHECK(merged.back().state.position.y == jitter.back().position.y);
+    for (std::size_t index = 1; index + 1 < merged.size(); ++index) {
+      CHECK(distance(merged[index].state.position,
+                     merged[index - 1].state.position) * displayScale > 0.35);
+      CHECK(merged[index].modeledSourceIndex >
+            merged[index - 1].modeledSourceIndex);
+    }
+
+    // Merging is anchored at the stable prefix, so incremental admission
+    // reproduces one complete rebuild exactly.
+    CurrentInkInputModeler whole(0.4, displayScale);
+    whole.start();
+    whole.extend(jitter, jitter.back().elapsedTime, true);
+    CHECK(whole.modeledInputs().size() == merged.size());
+    for (std::size_t index = 0;
+         index < merged.size() && index < whole.modeledInputs().size(); ++index) {
+      const auto& expected = whole.modeledInputs()[index];
+      CHECK(expected.state.position.x == merged[index].state.position.x);
+      CHECK(expected.state.position.y == merged[index].state.position.y);
+      CHECK(expected.modeledSourceIndex == merged[index].modeledSourceIndex);
+    }
+
+    CurrentInkInputModeler exactJitter(0.0, displayScale);
+    exactJitter.start();
+    exactJitter.extend(jitter, jitter.back().elapsedTime, true);
+    CHECK(exactJitter.modeledInputs().size() == jitter.size());
+    for (std::size_t index = 0; index < jitter.size(); ++index) {
+      CHECK(exactJitter.modeledInputs()[index].state.position.x ==
+            jitter[index].position.x);
+      CHECK(exactJitter.modeledInputs()[index].state.position.y ==
+            jitter[index].position.y);
+    }
+  }
+
   for (const std::size_t batchSize : {std::size_t{1}, std::size_t{2},
                                       std::size_t{4}, std::size_t{8},
                                       std::size_t{256}}) {

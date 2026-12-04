@@ -12,7 +12,8 @@ import java.nio.ByteOrder
  *
  * Pen configuration returns the C ABI status. Active mutations use the fused
  * mutation/frame operation so the borrowed native frame is decoded before the
- * next mutation without a second JNI transition.
+ * next mutation without a second JNI transition. A predicted move also fuses
+ * the prediction replacement into that crossing.
  */
 @Keep
 @DoNotStrip
@@ -71,6 +72,19 @@ internal class InkEngine {
     currentTime: Double,
     buffer: ByteBuffer,
   ): Int
+
+  @FastNative
+  private external fun mutateBatchWithPredictionAndCopyNative(
+    realBuffer: ByteBuffer,
+    realCount: Int,
+    predictedBuffer: ByteBuffer,
+    predictedCount: Int,
+    currentTime: Double,
+    buffer: ByteBuffer,
+  ): Int
+
+  @FastNative
+  private external fun republishRealContoursAndCopyNative(buffer: ByteBuffer): Int
 
   internal fun configurePen(
     minWidth: Double,
@@ -141,40 +155,42 @@ internal class InkEngine {
   ): InkStrokeFrame {
     checkOpen()
     require(batch.count in 1..RealInputBatch.MAX_INPUTS)
-    return InkPerfetto.section("InkSign/JNI real batch mutate+frame") {
-      batch.buffer.position(0)
-      batch.buffer.limit(batch.count * REAL_INPUT_DOUBLES * Double.SIZE_BYTES)
-      var resultFrame: InkStrokeFrame? = null
-      var mutationPending = true
-      while (resultFrame == null) {
-        val result = if (mutationPending) {
-          mutationPending = false
-          mutateBatchAndCopyNative(
-            operation,
-            batch.buffer,
-            batch.count,
-            frameBuffer,
-          )
-        } else {
-          copyFrameNative(frameBuffer)
-        }
-        when {
-          result == COPY_SUCCESS -> {
-            resultFrame = InkPerfetto.section("InkSign/frame decode") {
-              InkStrokeFrameCodec.decode(frameBuffer, decodedFrame)
-            }
-          }
-          result >= 0 -> {
-            frameBuffer = ByteBuffer.allocateDirect(nextFrameBufferCapacity(result))
-              .order(ByteOrder.nativeOrder())
-          }
-          result <= MUTATION_ERROR_BASE -> {
-            throw InkStrokeMutationException(MUTATION_ERROR_BASE - result)
-          }
-          else -> throw InkEngineException(-result)
-        }
-      }
-      resultFrame
+    batch.limitToInputs()
+    return readFrame("InkSign/JNI real batch mutate+frame", ::InkStrokeMutationException) {
+      mutateBatchAndCopyNative(operation, batch.buffer, batch.count, frameBuffer)
+    }
+  }
+
+  /**
+   * Applies one real Move batch and replaces prediction in one crossing. The
+   * frame is PREDICTION when prediction produced contours, otherwise the
+   * complete COMMITTED frame; a rejected prediction does not throw.
+   */
+  internal fun mutateRealBatchWithPredictionAndRead(
+    real: RealInputBatch,
+    predicted: PredictedInputBatch,
+    currentTimeMillis: Double,
+  ): InkStrokeFrame {
+    checkOpen()
+    require(real.count in 1..RealInputBatch.MAX_INPUTS)
+    require(predicted.count in 0..PredictedInputBatch.MAX_INPUTS)
+    real.limitToInputs()
+    predicted.limitToInputs()
+    return readFrame(
+      "InkSign/JNI real batch + prediction", ::InkStrokeMutationException,
+    ) {
+      mutateBatchWithPredictionAndCopyNative(
+        real.buffer, real.count, predicted.buffer, predicted.count,
+        currentTimeMillis, frameBuffer,
+      )
+    }
+  }
+
+  /** Discards any prediction and reads the active stroke's committed frame. */
+  internal fun republishRealContoursAndRead(): InkStrokeFrame {
+    checkOpen()
+    return readFrame("InkSign/JNI republish real contours", ::InkStrokeMutationException) {
+      republishRealContoursAndCopyNative(frameBuffer)
     }
   }
 
@@ -184,40 +200,9 @@ internal class InkEngine {
   ): InkStrokeFrame {
     checkOpen()
     require(batch.count in 0..PredictedInputBatch.MAX_INPUTS)
-    return InkPerfetto.section("InkSign/JNI replace prediction") {
-      batch.buffer.position(0)
-      batch.buffer.limit(batch.count * PREDICTED_INPUT_DOUBLES * Double.SIZE_BYTES)
-      var resultFrame: InkStrokeFrame? = null
-      var mutationPending = true
-      while (resultFrame == null) {
-        val result = if (mutationPending) {
-          mutationPending = false
-          replacePredictedInputsNative(
-            batch.buffer,
-            batch.count,
-            currentTimeMillis,
-            frameBuffer,
-          )
-        } else {
-          copyFrameNative(frameBuffer)
-        }
-        when {
-          result == COPY_SUCCESS -> {
-            resultFrame = InkPerfetto.section("InkSign/frame decode") {
-              InkStrokeFrameCodec.decode(frameBuffer, decodedFrame)
-            }
-          }
-          result >= 0 -> {
-            frameBuffer = ByteBuffer.allocateDirect(nextFrameBufferCapacity(result))
-              .order(ByteOrder.nativeOrder())
-          }
-          result <= MUTATION_ERROR_BASE -> {
-            throw InkStrokePredictionException(MUTATION_ERROR_BASE - result)
-          }
-          else -> throw InkEngineException(-result)
-        }
-      }
-      resultFrame
+    batch.limitToInputs()
+    return readFrame("InkSign/JNI replace prediction", ::InkStrokePredictionException) {
+      replacePredictedInputsNative(batch.buffer, batch.count, currentTimeMillis, frameBuffer)
     }
   }
 
@@ -243,41 +228,44 @@ internal class InkEngine {
     orientation: Double,
   ): InkStrokeFrame {
     checkOpen()
-    return InkPerfetto.section("InkSign/JNI mutate+frame") {
-      var mutationPending = true
-      var resultFrame: InkStrokeFrame? = null
-      while (resultFrame == null) {
-        val result = if (mutationPending) {
-          mutationPending = false
-          mutateAndCopyNative(
-            operation,
-            x,
-            y,
-            time,
-            pressure,
-            tilt,
-            orientation,
-            frameBuffer,
-          )
-        } else {
-          copyFrameNative(frameBuffer)
-        }
-        when {
-          result == COPY_SUCCESS -> {
-            resultFrame = InkStrokeFrameCodec.decode(frameBuffer, decodedFrame)
-          }
-          result >= 0 -> {
-            frameBuffer = ByteBuffer.allocateDirect(nextFrameBufferCapacity(result))
-              .order(ByteOrder.nativeOrder())
-          }
-          result <= MUTATION_ERROR_BASE -> {
-            throw InkStrokeMutationException(MUTATION_ERROR_BASE - result)
-          }
-          else -> throw InkEngineException(-result)
-        }
-      }
-      resultFrame
+    return readFrame("InkSign/JNI mutate+frame", ::InkStrokeMutationException) {
+      mutateAndCopyNative(operation, x, y, time, pressure, tilt, orientation, frameBuffer)
     }
+  }
+
+  /**
+   * Runs [mutate] once, then decodes the borrowed native frame, growing the
+   * frame buffer and re-copying when the frame does not fit.
+   */
+  private inline fun readFrame(
+    traceName: String,
+    mutationFailure: (Int) -> RuntimeException,
+    mutate: () -> Int,
+  ): InkStrokeFrame = InkPerfetto.section(traceName) {
+    var result = mutate()
+    while (result > COPY_SUCCESS) {
+      frameBuffer = ByteBuffer.allocateDirect(nextFrameBufferCapacity(result))
+        .order(ByteOrder.nativeOrder())
+      result = copyFrameNative(frameBuffer)
+    }
+    when {
+      result == COPY_SUCCESS -> InkPerfetto.section("InkSign/frame decode") {
+        // Diagnostics beyond suppression are only reported to traces.
+        InkStrokeFrameCodec.decode(frameBuffer, decodedFrame, InkPerfetto.isEnabled)
+      }
+      result <= MUTATION_ERROR_BASE -> throw mutationFailure(MUTATION_ERROR_BASE - result)
+      else -> throw InkEngineException(-result)
+    }
+  }
+
+  private fun RealInputBatch.limitToInputs() {
+    buffer.position(0)
+    buffer.limit(count * REAL_INPUT_DOUBLES * Double.SIZE_BYTES)
+  }
+
+  private fun PredictedInputBatch.limitToInputs() {
+    buffer.position(0)
+    buffer.limit(count * PREDICTED_INPUT_DOUBLES * Double.SIZE_BYTES)
   }
 
   private fun checkOpen() {

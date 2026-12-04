@@ -38,14 +38,38 @@
 
 ## Ink front buffer
 
-- Display one complete committed or prediction snapshot. Closed fill contours
-  use the same native cubics for display, history, and export.
-- Each accepted move batch produces one committed frame and at most one
-  replaceable prediction; terminal input produces the final history frame.
-  Ordinary `onDraw` excludes active ink.
-- Prediction is presentation-only. Clear it before committed frames and on
-  terminal input, cancellation, reset, replacement, presenter loss, mode change,
-  or disposal.
+- Translucent ink displays one complete committed or prediction snapshot.
+  Opaque ink draws committed contours, then composites prediction behind them
+  at 45% alpha (`DST_OVER`), fading prediction outside the committed shape.
+  `LowLatencyInkPredictionPresentation` records this policy independently of
+  which paths intersect the dirty region.
+- Closed fill contours follow the [native geometry contract](../stroke-engine/geometry.md).
+  Live frames draw cubics whose controls sit at their chord's thirds as lines;
+  final frames, history and export retain every cubic.
+- `PredictedInputBatch` anchors platform prediction on `RealSampleAdmission`'s
+  latest admitted sample. It admits strictly later finite samples, clips
+  prediction at 10 ms, and emits at most one interpolated boundary sample.
+  A rejected sample invalidates the batch. Only valid nonempty prediction
+  reaches the engine; see [native prediction and frames](../stroke-engine/prediction-frames.md).
+- `InkStrokeFrameCodec` decodes NSEF v16 (8 floats per segment, no per-segment
+  source ranges) straight into immutable `InkPathData` (primitive verb and
+  coordinate arrays). Frame paths are shared, not copied, by the composition,
+  history, and draw requests. Full diagnostics are decoded only while Perfetto
+  is enabled; otherwise only validity and suppression are read.
+- Front-buffer requests repaint the union of engine dirty regions since the
+  last request. A Full frame, or hiding a visible prediction without an engine
+  frame, falls back to the previous and current composition bounds.
+- `applyMoveBatch` coordinates accepted moves. Translucent ink uses the fused
+  real/prediction JNI operation; opaque ink reads the committed frame and,
+  for usable prediction, calls again for its preview. Pen-down also replaces
+  prediction separately. A prediction failure hides the preview without
+  cancelling the real stroke. Terminal input produces the final history
+  frame; ordinary `onDraw` excludes active ink.
+- Prediction is presentation-only. A translucent predicted move leaves the
+  retained committed contours behind the real stroke, so a move whose samples
+  are all filtered while prediction is visible republishes the committed frame
+  from the engine. Clear prediction before committed frames and on terminal input,
+  cancellation, reset, replacement, presenter loss, mode change, or disposal.
 - Input requires a presenter. Bound pending work and accept callbacks only for
   the current generation/sequence. A successful terminal frame commits its final
   outline through the core; synchronous change delivery installs durable rendering

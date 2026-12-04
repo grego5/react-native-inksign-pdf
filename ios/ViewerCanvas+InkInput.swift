@@ -2,6 +2,14 @@ import CoreGraphics
 import PencilKit
 import UIKit
 
+/// Identifies a committed drawing installed on the canvas.
+struct InstalledCommittedDrawing: Equatable {
+  let pageID: UUID
+  let history: ObjectIdentifier
+  let revision: UInt64
+  let transform: CGAffineTransform
+}
+
 extension ViewerCanvas {
   /// PencilKit owns high-frequency input, smoothing, pressure handling, and
   /// prediction. PencilKit's begin/end tool callbacks own the interaction
@@ -11,6 +19,7 @@ extension ViewerCanvas {
   func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
     guard canvasView === self.canvasView,
           !self.canvasView.isInstallingDrawing else { return }
+    installedCommittedDrawing = nil
     if let transactionID = endedDrawingTransactionID {
       finishEndedDrawingTransaction(transactionID: transactionID)
       return
@@ -46,7 +55,8 @@ extension ViewerCanvas {
     activeDrawingContext = viewerDocument.map {
       InkSignPdfCorePageContext(generation: documentCoordinator.generation, pageID: $0.activePage.id)
     }
-    activeDrawingBaseline = viewerDocument?.activePage.history.content
+    activeDrawingBaseline = viewerDocument.map { InkSignPdfDrawingBaseline(history: $0.activePage.history) }
+    installedCommittedDrawing = nil
     activeDrawingPageToOverlayTransform = pageToOverlayTransform
   }
 
@@ -112,7 +122,11 @@ extension ViewerCanvas {
     endedDrawingContext = nil
     endedDrawingBaseline = nil
     endedDrawingPageToOverlayTransform = nil
-    if hadInteraction { canvasView.cancelDrawingInteraction() }
+    if hadInteraction {
+      // Live ink may be on the canvas although the committed revision is unchanged.
+      installedCommittedDrawing = nil
+      canvasView.cancelDrawingInteraction()
+    }
     if clearLive { installCommittedDrawing() }
     installPenAfterDrawing()
   }
@@ -132,7 +146,7 @@ extension ViewerCanvas {
     let finished = canonicalDrawing(from: canvasView.drawing, using: transform)
     var adopted = sameDrawing(finished, baseline.drawing)
     if !adopted {
-      adopted = (try? documentCore.commitDrawing(finished, replacing: baseline.drawing,
+      adopted = (try? documentCore.commitDrawing(finished, replacing: baseline,
         context: context)) == true
     }
     // A synchronous observer may already have cancelled/replaced the input.
@@ -141,7 +155,13 @@ extension ViewerCanvas {
     endedDrawingContext = nil
     endedDrawingBaseline = nil
     endedDrawingPageToOverlayTransform = nil
-    if !adopted { installCommittedDrawing() }
+    if adopted {
+      // The canvas already shows the adopted drawing under this transform.
+      let key = committedDrawingKey()
+      installedCommittedDrawing = key?.transform == transform ? key : nil
+    } else {
+      installCommittedDrawing()
+    }
     installPenAfterDrawing()
     emitChange()
   }
@@ -153,21 +173,32 @@ extension ViewerCanvas {
 
   func installCommittedDrawing() {
     let displayed: PKDrawing
-    let committedDrawing = viewerDocument?.activePage.history.content.drawing ?? PKDrawing()
-    if let activePageID = viewerDocument?.activePage.id,
-       attachedOverlayPage == activePageID,
-       overlayTransformPage == activePageID,
-       let transform = pageToOverlayTransform {
-      if sameDrawing(canonicalDrawing(from: canvasView.drawing, using: transform), committedDrawing) {
+    let key = committedDrawingKey()
+    if let key {
+      if key == installedCommittedDrawing { return }
+      let committedDrawing = viewerDocument?.activePage.history.content.drawing ?? PKDrawing()
+      if sameDrawing(canonicalDrawing(from: canvasView.drawing, using: key.transform), committedDrawing) {
+        installedCommittedDrawing = key
         return
       }
-      displayed = committedDrawing.transformed(using: transform)
+      displayed = committedDrawing.transformed(using: key.transform)
     } else {
       displayed = PKDrawing()
     }
     canvasView.isInstallingDrawing = true
     canvasView.drawing = displayed
     canvasView.isInstallingDrawing = false
+    installedCommittedDrawing = key
+  }
+
+  /// The committed drawing the canvas should show for the attached active page.
+  private func committedDrawingKey() -> InstalledCommittedDrawing? {
+    guard let page = viewerDocument?.activePage,
+          attachedOverlayPage == page.id,
+          overlayTransformPage == page.id,
+          let transform = pageToOverlayTransform else { return nil }
+    return InstalledCommittedDrawing(pageID: page.id, history: ObjectIdentifier(page.history),
+                                     revision: page.history.revision, transform: transform)
   }
 
   func canonicalDrawing(from displayed: PKDrawing,
@@ -176,7 +207,7 @@ extension ViewerCanvas {
   }
 
   func sameDrawing(_ lhs: PKDrawing, _ rhs: PKDrawing) -> Bool {
-    lhs.dataRepresentation() == rhs.dataRepresentation()
+    lhs.hasSameContent(as: rhs)
   }
 
   private func installPenAfterDrawing() {

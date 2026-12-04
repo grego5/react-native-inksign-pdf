@@ -72,7 +72,7 @@ internal class LowLatencyInkPayloadMailboxTest : LowLatencyInkPresenterTestBase(
   @Test
   fun completionQueuePreservesNoAckAndSuccessfulEntriesInCallbackOrder() {
     val queue = LowLatencyInkCompletionQueue()
-    val acknowledgement = LowLatencyInkPresentationAcknowledgement(3L, 7L, 11L)
+    val acknowledgement = LowLatencyInkPresentationAcknowledgement(3L, 7L)
 
     queue.append(null)
     queue.append(acknowledgement)

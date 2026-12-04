@@ -10,6 +10,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -43,6 +45,136 @@ internal class LowLatencyInkDrawCallbackTest : LowLatencyInkPresenterTestBase() 
       callback.onDrawMultiBufferedLayer(Canvas(bitmap), 50, 50, listOf(token))
       assertEquals(Color.BLACK, bitmap.getPixel(20, 20))
       assertEquals(1L, callback.diagnostics().finalMultiBufferSnapshotDrawCount)
+    } finally { bitmap.recycle() }
+  }
+
+  @Test
+  fun rotatedPageTransformDrawsPathsWhereTheDirtyRegionMapsThem() {
+    // Page (x, y) -> view (50 - y, x): a 90-degree page rotation.
+    val rotated = PageTransform(0.0, 1.0, -1.0, 0.0, 50.0, 0.0)
+    val pageSquare = InkPathData(
+      commands = listOf(
+        InkPathCommand(InkPathCommand.MOVE, 5f, 30f),
+        InkPathCommand(InkPathCommand.LINE, 15f, 30f),
+        InkPathCommand(InkPathCommand.LINE, 15f, 45f),
+        InkPathCommand(InkPathCommand.LINE, 5f, 45f),
+        InkPathCommand(InkPathCommand.CLOSE),
+      ),
+      bounds = InkBounds(5f, 30f, 15f, 45f),
+    )
+    val region = LowLatencyInkDirtyRegionCalculator.calculate(
+      null, LowLatencyInkBoundsSnapshot(pageSquare.bounds, null, null), rotated, 50, 50,
+    )!!
+    assertEquals(InkDirtyRegion(4, 4, 21, 16), region)
+    val request = LowLatencyInkDrawRequest(
+      generation = 31L, sequence = 1L, dirtyRegion = region, pageToView = rotated,
+      bufferWidth = 50, bufferHeight = 50,
+      paths = listOf(
+        LowLatencyInkDrawPath("rotated", pageSquare, LowLatencyInkPathRole.REAL, Color.BLACK),
+      ),
+      realPathCount = 1, predictionPathCount = 0,
+    )
+    val payloads = LowLatencyInkPayloadMailbox()
+    val callback = LowLatencyInkDrawCallback(
+      currentGeneration = AtomicLong(31L),
+      lastConsumedSequence = AtomicLong(0L),
+      payloads = payloads,
+    )
+    val bitmap = Bitmap.createBitmap(50, 50, Bitmap.Config.ARGB_8888)
+    try {
+      Canvas(bitmap).drawColor(Color.WHITE)
+      callback.onDrawFrontBufferedLayer(Canvas(bitmap), 50, 50, payloads.publish(request))
+      assertEquals(Color.BLACK, bitmap.getPixel(12, 10))
+      assertEquals(1L, callback.diagnostics().renderedRegionCount)
+    } finally { bitmap.recycle() }
+  }
+
+  @Test
+  fun opaquePredictionCompositesProtrudingTipBehindRealAtReducedAlpha() {
+    val identity = PageTransform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    fun rectPath(left: Float, top: Float, right: Float, bottom: Float) = InkPathData(
+      commands = listOf(
+        InkPathCommand(InkPathCommand.MOVE, left, top),
+        InkPathCommand(InkPathCommand.LINE, right, top),
+        InkPathCommand(InkPathCommand.LINE, right, bottom),
+        InkPathCommand(InkPathCommand.LINE, left, bottom),
+        InkPathCommand(InkPathCommand.CLOSE),
+      ),
+      bounds = InkBounds(left, top, right, bottom),
+    )
+    val realSquare = rectPath(10f, 10f, 25f, 25f)
+    val predictionSquare = rectPath(10f, 10f, 40f, 25f)
+    val request = LowLatencyInkDrawRequest(
+      generation = 32L,
+      sequence = 1L,
+      dirtyRegion = InkDirtyRegion(0, 0, 50, 50),
+      pageToView = identity,
+      bufferWidth = 50,
+      bufferHeight = 50,
+      paths = listOf(
+        LowLatencyInkDrawPath("real-0", realSquare, LowLatencyInkPathRole.REAL, Color.BLACK),
+        LowLatencyInkDrawPath(
+          "prediction-0", predictionSquare, LowLatencyInkPathRole.PREDICTION, Color.BLACK,
+        ),
+      ),
+      realPathCount = 1,
+      predictionPathCount = 1,
+      predictionPresentation = LowLatencyInkPredictionPresentation.BEHIND_REAL,
+    )
+    assertProtrudingTipAtReducedAlpha(request, realPixel = Color.BLACK)
+  }
+
+  @Test
+  fun opaquePredictionOnlyRegionKeepsReducedAlpha() {
+    val identity = PageTransform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    val predictionSquare = InkPathData(
+      commands = listOf(
+        InkPathCommand(InkPathCommand.MOVE, 10f, 10f),
+        InkPathCommand(InkPathCommand.LINE, 40f, 10f),
+        InkPathCommand(InkPathCommand.LINE, 40f, 25f),
+        InkPathCommand(InkPathCommand.LINE, 10f, 25f),
+        InkPathCommand(InkPathCommand.CLOSE),
+      ),
+      bounds = InkBounds(10f, 10f, 40f, 25f),
+    )
+    // The dirty region clipped out every real path; the presentation mode still
+    // composites the protruding prediction at reduced alpha.
+    val request = LowLatencyInkDrawRequest(
+      generation = 32L,
+      sequence = 1L,
+      dirtyRegion = InkDirtyRegion(28, 0, 50, 50),
+      pageToView = identity,
+      bufferWidth = 50,
+      bufferHeight = 50,
+      paths = listOf(
+        LowLatencyInkDrawPath(
+          "prediction-0", predictionSquare, LowLatencyInkPathRole.PREDICTION, Color.BLACK,
+        ),
+      ),
+      realPathCount = 0,
+      predictionPathCount = 1,
+      predictionPresentation = LowLatencyInkPredictionPresentation.BEHIND_REAL,
+    )
+    assertProtrudingTipAtReducedAlpha(request, realPixel = Color.TRANSPARENT)
+  }
+
+  private fun assertProtrudingTipAtReducedAlpha(request: LowLatencyInkDrawRequest, realPixel: Int) {
+    val payloads = LowLatencyInkPayloadMailbox()
+    val callback = LowLatencyInkDrawCallback(
+      currentGeneration = AtomicLong(32L),
+      lastConsumedSequence = AtomicLong(0L),
+      payloads = payloads,
+    )
+    val bitmap = Bitmap.createBitmap(50, 50, Bitmap.Config.ARGB_8888)
+    try {
+      callback.onDrawFrontBufferedLayer(Canvas(bitmap), 50, 50, payloads.publish(request))
+      assertEquals(realPixel, bitmap.getPixel(18, 18))
+      val tipPixel = bitmap.getPixel(32, 18)
+      val expectedAlpha = (255 * LowLatencyInkDrawCallback.PREDICTION_ALPHA_FACTOR).roundToInt()
+      assertTrue(abs(Color.alpha(tipPixel) - expectedAlpha) <= 1)
+      assertEquals(0, Color.red(tipPixel))
+      assertEquals(0, Color.green(tipPixel))
+      assertEquals(0, Color.blue(tipPixel))
     } finally { bitmap.recycle() }
   }
 
@@ -144,8 +276,6 @@ internal class LowLatencyInkDrawCallbackTest : LowLatencyInkPresenterTestBase() 
     instrumentation.runOnMainSync {
       presenter.clear()
       val diagnostics = requireNotNull(presenter.drawDiagnostics())
-      assertEquals(0, diagnostics.workerPathCacheCount)
-      assertFalse(diagnostics.workerStableBitmapPresent)
       assertFalse(diagnostics.workerOffscreenPresent)
       presenter.release()
     }
@@ -287,21 +417,18 @@ internal class LowLatencyInkDrawCallbackTest : LowLatencyInkPresenterTestBase() 
   }
 
   @Test
-  fun acknowledgedStablePixelsSurviveALaterCrossingTailReplacement() {
-    val stablePath = rectDrawRequest(1L, 20, 95, 220, 105).paths.single().copy(
-      key = "stable-real/0-1",
-      stable = true,
-      stableContourStart = 0L,
-      stableContourEnd = 1L,
+  fun crossingTailReplacementRedrawsRetainedPathsAndClearsTheOldTail() {
+    val bodyPath = rectDrawRequest(1L, 20, 95, 220, 105).paths.single().copy(
+      key = "real-0",
     )
     val oldTailPath = rectDrawRequest(1L, 90, 50, 100, 150).paths.single().copy(
-      key = "real/1-2",
+      key = "real-1",
     )
     val firstRequest = multiRectDrawRequest(
       sequence = 1L,
       dirtyRegion = InkDirtyRegion(19, 49, 221, 151),
-      paths = listOf(stablePath, oldTailPath),
-    ).copy(stableBoundary = 1L)
+      paths = listOf(bodyPath, oldTailPath),
+    )
 
     val mailbox = LowLatencyInkPayloadMailbox()
     val callback = LowLatencyInkDrawCallback(
@@ -313,37 +440,35 @@ internal class LowLatencyInkDrawCallbackTest : LowLatencyInkPresenterTestBase() 
     callback.onDrawFrontBufferedLayer(canvas, 300, 300, firstToken)
     callback.completeFrontBufferedLayerForTest()
 
-    // The acknowledged stable path is intentionally absent, matching UI rolling-prefix
-    // eviction. The dirty box crosses it while replacing the old mutable tail.
+    // The dirty box crosses the retained body while replacing the old tail; every path that
+    // intersects it is redrawn, so only the obsolete tail pixels disappear.
     val newTailPath = rectDrawRequest(2L, 110, 50, 120, 150).paths.single().copy(
-      key = "real/2-3",
+      key = "real-1",
     )
     val replacement = multiRectDrawRequest(
       sequence = 2L,
       dirtyRegion = InkDirtyRegion(89, 49, 121, 151),
-      paths = listOf(newTailPath),
-    ).copy(stableBoundary = 1L)
+      paths = listOf(bodyPath, newTailPath),
+    )
     val replacementToken = mailbox.publish(replacement)
     callback.onDrawFrontBufferedLayer(canvas, 300, 300, replacementToken)
 
+    assertEquals(Color.CYAN, bitmap.getPixel(30, 100))
     assertEquals(Color.CYAN, bitmap.getPixel(105, 100))
     assertEquals(Color.TRANSPARENT, bitmap.getPixel(95, 70))
     assertEquals(Color.CYAN, bitmap.getPixel(115, 70))
   }
 
   @Test
-  fun stablePixelsAreBakedOnceAcrossCallbacksBeforeUiAcknowledgement() {
-    val stablePath = rectDrawRequest(1L, 20, 95, 220, 105).paths.single().copy(
-      key = "stable-real/0-1",
-      stable = true,
-      stableContourStart = 0L,
-      stableContourEnd = 1L,
+  fun repeatedReplacementBeforeAcknowledgementDoesNotAccumulateCoverage() {
+    val bodyPath = rectDrawRequest(1L, 20, 95, 220, 105).paths.single().copy(
+      key = "real-0",
     )
     val firstRequest = multiRectDrawRequest(
       sequence = 1L,
       dirtyRegion = InkDirtyRegion(19, 94, 221, 106),
-      paths = listOf(stablePath),
-    ).copy(stableBoundary = 1L)
+      paths = listOf(bodyPath),
+    )
     val secondRequest = firstRequest.copy(sequence = 2L)
 
     val mailbox = LowLatencyInkPayloadMailbox()
@@ -355,8 +480,8 @@ internal class LowLatencyInkDrawCallbackTest : LowLatencyInkPresenterTestBase() 
 
     callback.onDrawFrontBufferedLayer(canvas, 300, 300, mailbox.publish(firstRequest))
     val afterFirstCallback = bitmap.copy(Bitmap.Config.ARGB_8888, false)
-    // No front-buffer completion is delivered between these worker callbacks, so the second
-    // request must not bake the same antialiased stable geometry into stableBitmap again.
+    // No front-buffer completion is delivered between these worker callbacks; the SRC replacement
+    // must not draw the antialiased edges over themselves.
     callback.onDrawFrontBufferedLayer(canvas, 300, 300, mailbox.publish(secondRequest))
 
     assertTrue(afterFirstCallback.sameAs(bitmap))

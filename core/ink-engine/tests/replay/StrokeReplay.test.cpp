@@ -1,5 +1,5 @@
 #include "ink-engine/tests/fixtures/StrokeFixtures.hpp"
-#include "circular/CubicBezierMath.hpp"
+#include "ink-engine/replay-tool/circular/CubicBezierMath.hpp"
 #include "ink-engine/replay-tool/StrokeReplay.hpp"
 #include "ink-engine/replay-tool/StrokeReplayInternal.hpp"
 #include "ink-engine/tests/support/TestSupport.hpp"

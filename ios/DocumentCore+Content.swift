@@ -30,6 +30,14 @@ extension DocumentCore {
     changed(.page(page.id))
     return true
   }
+  func commitDrawing(_ drawing: PKDrawing, replacing baseline: InkSignPdfDrawingBaseline,
+                     context: InkSignPdfCorePageContext) throws -> Bool {
+    try requireContentMutationReady()
+    let page = try self.page(context)
+    guard page.history.recordDrawing(drawing, replacing: baseline) else { return false }
+    changed(.page(page.id))
+    return true
+  }
   func undo(_ context: InkSignPdfCorePageContext) throws {
     try requireContentMutationReady()
     let page = try self.page(context)

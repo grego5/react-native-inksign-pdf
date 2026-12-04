@@ -14,9 +14,11 @@ namespace {
 using detail::ScopedPerfettoTrace;
 
 constexpr std::uint32_t kFrameMagic = 0x4E534546;  // "NSEF"
-constexpr std::uint32_t kFrameVersion = 15;
-constexpr std::size_t kFrameHeaderBytes = 456;
-constexpr std::size_t kCubicSegmentBytes = sizeof(double) * 8 + sizeof(std::uint64_t) * 2;
+constexpr std::uint32_t kFrameVersion = 16;
+// 48 bytes of frame fields, 40 bytes of dirty bounds, 408 of diagnostics.
+constexpr std::size_t kFrameHeaderBytes = 496;
+// p0, c1, c2, p3 as floats; source ranges travel only in contour records.
+constexpr std::size_t kCubicSegmentBytes = sizeof(float) * 8;
 constexpr std::size_t kContourRecordBytes = sizeof(std::uint64_t) * 4 + sizeof(std::uint32_t) * 2;
 constexpr jint kInvalidFrameBuffer = -InkEngineStatusInvalidInput;
 constexpr jint kFrameSizeOverflow = -InkEngineStatusException;
@@ -24,6 +26,7 @@ constexpr jint kMutationErrorBase = -1000;
 constexpr std::size_t kInputValueCount = 6;
 constexpr std::size_t kInputBytes = kInputValueCount * sizeof(double);
 constexpr std::size_t kMaxRealInputs = INK_ENGINE_MAX_REAL_INPUT_BATCH;
+constexpr std::size_t kMaxPredictedInputs = 64;
 
 struct InputValues {
   double x;
@@ -33,6 +36,7 @@ struct InputValues {
   double tilt;
   double orientation;
 };
+static_assert(sizeof(InputValues) == kInputBytes);
 
 constexpr double kMillisToSeconds = 0.001;
 
@@ -89,14 +93,17 @@ void writeValue(std::uint8_t*& cursor, Value value) noexcept {
 void writeSegments(std::uint8_t*& cursor,
                    const InkEngineCubicSegment* segments,
                    std::size_t count) noexcept {
+  // Android paths are float, so narrowing here halves the copied bytes.
   for (std::size_t index = 0; index < count; ++index) {
     const auto& segment = segments[index];
-    writeValue(cursor, segment.p0.x); writeValue(cursor, segment.p0.y);
-    writeValue(cursor, segment.c1.x); writeValue(cursor, segment.c1.y);
-    writeValue(cursor, segment.c2.x); writeValue(cursor, segment.c2.y);
-    writeValue(cursor, segment.p3.x); writeValue(cursor, segment.p3.y);
-    writeValue(cursor, static_cast<std::uint64_t>(segment.sourceStart));
-    writeValue(cursor, static_cast<std::uint64_t>(segment.sourceEnd));
+    const float values[] = {
+        static_cast<float>(segment.p0.x), static_cast<float>(segment.p0.y),
+        static_cast<float>(segment.c1.x), static_cast<float>(segment.c1.y),
+        static_cast<float>(segment.c2.x), static_cast<float>(segment.c2.y),
+        static_cast<float>(segment.p3.x), static_cast<float>(segment.p3.y)};
+    static_assert(sizeof(values) == kCubicSegmentBytes);
+    std::memcpy(cursor, values, sizeof(values));
+    cursor += sizeof(values);
   }
 }
 
@@ -112,6 +119,12 @@ void serializeFrame(
   writeValue(cursor, frame.committedPointCount);
   writeValue(cursor, static_cast<std::uint64_t>(frame.segmentCount));
   writeValue(cursor, static_cast<std::uint64_t>(frame.contourCount));
+  writeValue(cursor, frame.dirtyKind);
+  writeValue(cursor, std::uint32_t{0});
+  writeValue(cursor, frame.dirtyMin.x);
+  writeValue(cursor, frame.dirtyMin.y);
+  writeValue(cursor, frame.dirtyMax.x);
+  writeValue(cursor, frame.dirtyMax.y);
   const auto& diagnostics = frame.diagnostics;
   writeValue(cursor, diagnostics.validityFlags);
   writeValue(cursor, static_cast<std::uint32_t>(diagnostics.suppressionReason));
@@ -181,6 +194,27 @@ void serializeFrame(
 jint toJInt(std::size_t value) noexcept {
   constexpr auto max = static_cast<std::size_t>(std::numeric_limits<jint>::max());
   return value > max ? kFrameSizeOverflow : static_cast<jint>(value);
+}
+
+// Decodes count packed millisecond inputs from a direct buffer.
+bool readInputs(jni::alias_ref<jni::JByteBuffer> buffer, std::size_t count,
+                InkEngineInput* destination) noexcept {
+  if (count == 0) return true;
+  if (buffer == nullptr) return false;
+  auto* environment = jni::Environment::current();
+  const auto capacity = environment->GetDirectBufferCapacity(buffer.get());
+  const auto* source = static_cast<const std::uint8_t*>(
+      environment->GetDirectBufferAddress(buffer.get()));
+  if (capacity < 0 || source == nullptr ||
+      static_cast<std::size_t>(capacity) < count * kInputBytes) {
+    return false;
+  }
+  for (std::size_t index = 0; index < count; ++index) {
+    InputValues values{};
+    std::memcpy(&values, source + index * kInputBytes, kInputBytes);
+    destination[index] = makeInput(values);
+  }
+  return true;
 }
 
 }  // namespace
@@ -278,34 +312,13 @@ jint JInkEngine::mutateBatchAndCopy(
     jint inputCount,
     jni::alias_ref<jni::JByteBuffer> buffer) noexcept {
   ScopedPerfettoTrace trace("InkSign/C++ real batch mutation");
+  std::array<InkEngineInput, kMaxRealInputs> inputs{};
   if (inputCount <= 0 || static_cast<std::size_t>(inputCount) > kMaxRealInputs ||
       (operation != INK_ENGINE_BATCH_OPERATION_UPDATE &&
-       operation != INK_ENGINE_BATCH_OPERATION_END) || inputBuffer == nullptr) {
+       operation != INK_ENGINE_BATCH_OPERATION_END) ||
+      inputBuffer == nullptr ||
+      !readInputs(inputBuffer, static_cast<std::size_t>(inputCount), inputs.data())) {
     return kMutationErrorBase - InkEngineStatusInvalidInput;
-  }
-
-  auto* environment = jni::Environment::current();
-  const auto capacity = environment->GetDirectBufferCapacity(inputBuffer.get());
-  const auto* source = static_cast<const std::uint8_t*>(
-      environment->GetDirectBufferAddress(inputBuffer.get()));
-  const auto requiredBytes = static_cast<std::size_t>(inputCount) * kInputBytes;
-  if (capacity < 0 || source == nullptr ||
-      static_cast<std::size_t>(capacity) < requiredBytes) {
-    return kMutationErrorBase - InkEngineStatusInvalidInput;
-  }
-
-  std::array<InkEngineInput, kMaxRealInputs> inputs{};
-  for (std::size_t index = 0; index < static_cast<std::size_t>(inputCount);
-       ++index) {
-    InputValues values{};
-    const auto* cursor = source + index * kInputBytes;
-    std::memcpy(&values.x, cursor, sizeof(double)); cursor += sizeof(double);
-    std::memcpy(&values.y, cursor, sizeof(double)); cursor += sizeof(double);
-    std::memcpy(&values.time, cursor, sizeof(double)); cursor += sizeof(double);
-    std::memcpy(&values.pressure, cursor, sizeof(double)); cursor += sizeof(double);
-    std::memcpy(&values.tilt, cursor, sizeof(double)); cursor += sizeof(double);
-    std::memcpy(&values.orientation, cursor, sizeof(double));
-    inputs[index] = makeInput(values);
   }
 
   const auto status = ink_engine_mutate_batch(
@@ -322,41 +335,11 @@ jint JInkEngine::replacePredictedInputs(
     jdouble currentTime,
     jni::alias_ref<jni::JByteBuffer> buffer) noexcept {
   ScopedPerfettoTrace trace("InkSign/C++ replace prediction");
-  constexpr std::size_t kInputValueCount = 6;
-  constexpr std::size_t kInputBytes = kInputValueCount * sizeof(double);
-  constexpr std::size_t kMaxInputs = 64;
-  if (inputCount < 0 || static_cast<std::size_t>(inputCount) > kMaxInputs ||
-      inputBuffer == nullptr) {
+  std::array<InkEngineInput, kMaxPredictedInputs> inputs{};
+  if (inputCount < 0 || static_cast<std::size_t>(inputCount) > kMaxPredictedInputs ||
+      inputBuffer == nullptr ||
+      !readInputs(inputBuffer, static_cast<std::size_t>(inputCount), inputs.data())) {
     return kMutationErrorBase - InkEngineStatusInvalidInput;
-  }
-
-  auto* environment = jni::Environment::current();
-  const auto capacity = environment->GetDirectBufferCapacity(inputBuffer.get());
-  const auto* source = static_cast<const std::uint8_t*>(
-      environment->GetDirectBufferAddress(inputBuffer.get()));
-  const auto requiredBytes = static_cast<std::size_t>(inputCount) * kInputBytes;
-  if (capacity < 0 || source == nullptr ||
-      static_cast<std::size_t>(capacity) < requiredBytes) {
-    return kMutationErrorBase - InkEngineStatusInvalidInput;
-  }
-
-  std::array<InkEngineInput, kMaxInputs> inputs{};
-  for (std::size_t index = 0; index < static_cast<std::size_t>(inputCount);
-       ++index) {
-    InputValues values{};
-    const auto* cursor = source + index * kInputBytes;
-    std::memcpy(&values.x, cursor, sizeof(double));
-    cursor += sizeof(double);
-    std::memcpy(&values.y, cursor, sizeof(double));
-    cursor += sizeof(double);
-    std::memcpy(&values.time, cursor, sizeof(double));
-    cursor += sizeof(double);
-    std::memcpy(&values.pressure, cursor, sizeof(double));
-    cursor += sizeof(double);
-    std::memcpy(&values.tilt, cursor, sizeof(double));
-    cursor += sizeof(double);
-    std::memcpy(&values.orientation, cursor, sizeof(double));
-    inputs[index] = makeInput(values);
   }
 
   const auto status = ink_engine_replace_predicted_inputs(
@@ -366,6 +349,42 @@ jint JInkEngine::replacePredictedInputs(
     return kMutationErrorBase - status;
   }
   ScopedPerfettoTrace frameTrace("InkSign/C++ frame copy");
+  return copyFrameImpl(engine_, buffer);
+}
+
+jint JInkEngine::mutateBatchWithPredictionAndCopy(
+    jni::alias_ref<jni::JByteBuffer> realBuffer,
+    jint realCount,
+    jni::alias_ref<jni::JByteBuffer> predictedBuffer,
+    jint predictedCount,
+    jdouble currentTime,
+    jni::alias_ref<jni::JByteBuffer> buffer) noexcept {
+  ScopedPerfettoTrace trace("InkSign/C++ real batch + prediction");
+  std::array<InkEngineInput, kMaxRealInputs> real{};
+  std::array<InkEngineInput, kMaxPredictedInputs> predicted{};
+  if (realCount <= 0 || static_cast<std::size_t>(realCount) > kMaxRealInputs ||
+      predictedCount < 0 ||
+      static_cast<std::size_t>(predictedCount) > kMaxPredictedInputs ||
+      realBuffer == nullptr ||
+      !readInputs(realBuffer, static_cast<std::size_t>(realCount), real.data()) ||
+      !readInputs(predictedBuffer, static_cast<std::size_t>(predictedCount),
+                  predicted.data())) {
+    return kMutationErrorBase - InkEngineStatusInvalidInput;
+  }
+  const auto status = ink_engine_mutate_batch_with_prediction(
+      engine_, real.data(), static_cast<std::size_t>(realCount),
+      predicted.data(), static_cast<std::size_t>(predictedCount),
+      currentTime * kMillisToSeconds);
+  if (status != InkEngineStatusOk) return kMutationErrorBase - status;
+  ScopedPerfettoTrace frameTrace("InkSign/C++ frame copy");
+  return copyFrameImpl(engine_, buffer);
+}
+
+jint JInkEngine::republishRealContoursAndCopy(
+    jni::alias_ref<jni::JByteBuffer> buffer) noexcept {
+  ScopedPerfettoTrace trace("InkSign/C++ republish real contours");
+  const auto status = ink_engine_republish_real_contours(engine_);
+  if (status != InkEngineStatusOk) return kMutationErrorBase - status;
   return copyFrameImpl(engine_, buffer);
 }
 
@@ -389,6 +408,12 @@ void JInkEngine::registerNatives() {
       makeNativeMethod(
           "replacePredictedInputsNative",
           JInkEngine::replacePredictedInputs),
+      makeNativeMethod(
+          "mutateBatchWithPredictionAndCopyNative",
+          JInkEngine::mutateBatchWithPredictionAndCopy),
+      makeNativeMethod(
+          "republishRealContoursAndCopyNative",
+          JInkEngine::republishRealContoursAndCopy),
       makeNativeMethod("closeNative", JInkEngine::close),
   });
 }

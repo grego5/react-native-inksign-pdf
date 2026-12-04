@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <span>
 #include <stdexcept>
 
@@ -17,6 +18,20 @@ namespace margelo::nitro::inksignpdf {
 namespace {
 
 using SteadyClock = std::chrono::steady_clock;
+
+// Upstream simplification and tip-containment tolerance in logical display
+// units. Sub-pixel, but coarse enough to coalesce slow-stroke micro-steps.
+constexpr float kDisplayBrushEpsilon = 0.1f;
+
+float displayBrushEpsilonFor(const detail::SignatureStrokeStyle& style) noexcept {
+  const double minTerminalDiameterDisplay =
+      2.0 * style.minimumTerminalRadius() *
+      style.logicalDisplayUnitsPerPageUnit();
+  const double bounded = std::min(static_cast<double>(kDisplayBrushEpsilon),
+                                  minTerminalDiameterDisplay * 0.5);
+  return std::max(std::numeric_limits<float>::min(),
+                  static_cast<float>(bounded));
+}
 
 using Operation = detail::engine::Operation;
 
@@ -37,6 +52,7 @@ std::uint64_t elapsedNanos(SteadyClock::time_point start) {
           .count());
 }
 
+// Keeps contour storage: publishing paths reuse it, and the others clear it.
 void clearFrame(InkStrokeFrame& output) {
   output.type = InkStrokeFrameType::Committed;
   output.revision = 0;
@@ -44,7 +60,7 @@ void clearFrame(InkStrokeFrame& output) {
   output.diagnostics = {};
   output.modeledPointStart = 0;
   output.modeledPoints.clear();
-  output.contours.clear();
+  output.dirty = {};
 }
 
 void prepareFrame(InkStrokeFrame& output) {
@@ -94,6 +110,11 @@ InkStrokeStatus InkEngine::setConfig(InkStrokeConfig config) {
   if (!validConfig(config))
     return {InkStrokeStatusCode::InvalidInput,
             "stroke configuration contains an invalid value."};
+  // begin() resets the stroke state, so an unchanged pen keeps its workspace.
+  if (config.minWidth == config_.minWidth && config.maxWidth == config_.maxWidth &&
+      config.smoothing == config_.smoothing &&
+      config.logicalDisplayUnitsPerPageUnit == config_.logicalDisplayUnitsPerPageUnit)
+    return InkStrokeStatus::success();
   config_ = validateConfig(config);
   impl_ = std::make_unique<Impl>(config_);
   return InkStrokeStatus::success();
@@ -112,7 +133,10 @@ template <typename ImplType>
 InkStrokeStatus applyRealInput(ImplType& impl, std::span<const InkStrokeInput> inputs,
                             Operation operation, bool terminal,
                             InkStrokeFrame& output,
-                            bool activateOnAcceptedMovement) {
+                            bool activateOnAcceptedMovement,
+                            bool copyModeledPoints,
+                            bool publish = true,
+                            detail::TerminalStyling* terminalStylingOut = nullptr) {
   const auto modelStart = SteadyClock::now();
   detail::InputStatus inputStatus =
       operation == Operation::End
@@ -134,6 +158,7 @@ InkStrokeStatus applyRealInput(ImplType& impl, std::span<const InkStrokeInput> i
         });
     if (!acceptedMovement) {
       clearFrame(output);
+      output.contours.clear();
       output.diagnostics = impl.diagnosticsSnapshot();
       return InkStrokeStatus::success();
     }
@@ -142,7 +167,7 @@ InkStrokeStatus applyRealInput(ImplType& impl, std::span<const InkStrokeInput> i
   const auto geometryStart = SteadyClock::now();
   const detail::SignatureBrushRealInput brushInput{
       .states = impl.centerlineUpdate.modeledRealInputs,
-      .replacementStart = impl.centerlineUpdate.stableInputStart,
+      .replacementStart = impl.brushConsumedStableCount,
       .stableCount = impl.centerlineUpdate.stableInputCount,
       .lastMovingSpeed =
           detail::length(impl.centerline.lastRealMovingVelocity()),
@@ -155,17 +180,40 @@ InkStrokeStatus applyRealInput(ImplType& impl, std::span<const InkStrokeInput> i
                ? impl.brush.finish(brushInput, impl.workStats, diagnostics)
                : impl.brush.update(brushInput, impl.workStats, diagnostics);
   }();
+  impl.brushConsumedStableCount = brushInput.stableCount;
   detail::perfettoCounter(
       "InkSign C++ emitted upstream states",
       tips.newFixedUpstreamStates.size() + tips.volatileUpstreamStates.size());
   const std::size_t modeledStart = tips.modeledPointStart;
-  impl.upstream.extend(tips.newFixedUpstreamStates,
-                       tips.volatileUpstreamStates);
+  if (tips.restartUpstream) {
+    // The finish taper rewrites states upstream already fixed.
+    impl.upstream.reset();
+    impl.markDirtyFull();
+  }
+  impl.extendUpstream(tips.newFixedUpstreamStates,
+                      tips.volatileUpstreamStates);
   if (!terminal) {
-    impl.publishContours(tips.modeledPoints.size(), modeledStart, output);
-    output.modeledPoints.assign(
-        tips.modeledPoints.begin() + static_cast<std::ptrdiff_t>(modeledStart),
-        tips.modeledPoints.end());
+    impl.realVolatileStates.assign(tips.volatileUpstreamStates.begin(),
+                                   tips.volatileUpstreamStates.end());
+  } else if (terminalStylingOut != nullptr) {
+    *terminalStylingOut = tips.terminalStyling;
+  }
+  impl.upstreamShowsPrediction = false;
+  if (!terminal) {
+    if (publish) {
+      impl.publishContours(tips.modeledPoints.size(), modeledStart, output);
+    } else {
+      // The caller publishes either prediction or these real contours into
+      // output.contours, which keeps its capacity until then.
+      output.committedPointCount = tips.modeledPoints.size();
+      output.modeledPointStart = modeledStart;
+    }
+    if (copyModeledPoints)
+      output.modeledPoints.assign(
+          tips.modeledPoints.begin() + static_cast<std::ptrdiff_t>(modeledStart),
+          tips.modeledPoints.end());
+    else
+      output.modeledPoints.clear();
   }
   impl.geometryDurationNanos = elapsedNanos(geometryStart);
   output.diagnostics = impl.diagnosticsSnapshot();
@@ -192,9 +240,12 @@ InkStrokeStatus InkEngine::begin(const InkStrokeInput& input,
   if (!status.ok()) return detail::engine::fromInputStatus(status);
   impl_->contact.begin(impl_->centerlineUpdate.acceptedInput.time);
   impl_->upstream.start(
-      0.01f, static_cast<float>(config_.logicalDisplayUnitsPerPageUnit));
+      displayBrushEpsilonFor(impl_->brush.style()),
+      static_cast<float>(config_.logicalDisplayUnitsPerPageUnit));
   clearFrame(output);
+  output.contours.clear();
   output.diagnostics = impl_->diagnosticsSnapshot();
+  output.dirty = impl_->takeDirty();
   return InkStrokeStatus::success();
 }
 
@@ -209,7 +260,74 @@ InkStrokeStatus InkEngine::end(const InkStrokeInput& input, InkStrokeFrame& outp
 
 InkStrokeStatus InkEngine::updateBatch(std::span<const InkStrokeInput> inputs,
                                        InkStrokeFrame& output) {
-  return applyRealInput(*impl_, inputs, Operation::Update, false, output, true);
+  const auto status = applyRealInput(*impl_, inputs, Operation::Update, false,
+                                     output, true, frameModeledPoints_);
+  if (status.ok()) output.dirty = impl_->takeDirty();
+  return status;
+}
+
+InkStrokeStatus InkEngine::updateBatchWithPrediction(
+    std::span<const InkStrokeInput> realInputs,
+    std::span<const InkStrokeInput> predictedInputs, double currentTime,
+    InkStrokeFrame& output) {
+  if (predictedInputs.empty()) return updateBatch(realInputs, output);
+  auto& impl = *impl_;
+  const InkStrokeStatus status =
+      applyRealInput(impl, realInputs, Operation::Update, false, output, true,
+                     frameModeledPoints_, false);
+  if (!status.ok()) return status;
+  // Without accepted movement there is no brush state to predict from.
+  if (!impl.contact.movementAccepted()) {
+    output.dirty = impl.takeDirty();
+    return status;
+  }
+  const auto realModelNanos = impl.modelDurationNanos;
+  const auto realGeometryNanos = impl.geometryDurationNanos;
+  impl.geometryDurationNanos = 0;
+  auto& prediction = impl.predictionScratch;
+  // A rejected prediction never fails the real mutation; suppressionReason
+  // reports it and the real contours are published instead.
+  static_cast<void>(
+      impl.replacePredictedInputs(predictedInputs, currentTime, prediction));
+  prediction.diagnostics.modelDurationNanos = realModelNanos + impl.modelDurationNanos;
+  prediction.diagnostics.geometryDurationNanos =
+      realGeometryNanos + impl.geometryDurationNanos;
+  output.diagnostics = prediction.diagnostics;
+  if (prediction.diagnostics.suppressionReason ==
+          InkStrokePredictionSuppressionReason::None &&
+      !prediction.contours.empty()) {
+    output.type = InkStrokeFrameType::Prediction;
+    output.revision = impl.revision;
+    // The swap hands the previous output's contour storage to the next
+    // prediction, so both keep their capacity.
+    output.contours.swap(prediction.contours);
+    output.dirty = impl.takeDirty();
+    return InkStrokeStatus::success();
+  }
+  impl.restoreRealTail();
+  impl.publishContours(output.committedPointCount, output.modeledPointStart, output);
+  output.dirty = impl.takeDirty();
+  return InkStrokeStatus::success();
+}
+
+InkStrokeStatus InkEngine::republishRealContours(InkStrokeFrame& output) {
+  auto& impl = *impl_;
+  if (!impl.contact.active())
+    return {InkStrokeStatusCode::NotInProgress,
+            "Republishing requires an active stroke."};
+  impl.restoreRealTail();
+  clearFrame(output);
+  if (impl.contact.movementAccepted()) {
+    const std::size_t count = impl.brush.modeledPoints().size();
+    impl.publishContours(count, count, output);
+  } else {
+    output.contours.clear();
+  }
+  output.diagnostics = impl.diagnosticsSnapshot();
+  // A republish follows presentation state the engine does not track.
+  impl.markDirtyFull();
+  output.dirty = impl.takeDirty();
+  return InkStrokeStatus::success();
 }
 
 InkStrokeStatus InkEngine::endBatch(std::span<const InkStrokeInput> inputs,
@@ -239,12 +357,12 @@ InkStrokeStatus InkEngine::endBatch(std::span<const InkStrokeInput> inputs,
     detail::perfettoCounter("InkSign C++ emitted upstream states",
                             tips.newFixedUpstreamStates.size() +
                                 tips.volatileUpstreamStates.size());
-    impl_->upstream.extend(tips.newFixedUpstreamStates,
-                           tips.volatileUpstreamStates);
+    impl_->extendUpstream(tips.newFixedUpstreamStates,
+                          tips.volatileUpstreamStates);
     clearFrame(output);
     output.type = InkStrokeFrameType::Final;
     output.committedPointCount = 1;
-    output.modeledPoints = impl_->brush.modeledPoints();
+    if (frameModeledPoints_) output.modeledPoints = impl_->brush.modeledPoints();
     impl_->publishContours(output.committedPointCount, 0, output);
     output.type = InkStrokeFrameType::Final;
     output.diagnostics = impl_->diagnosticsSnapshot();
@@ -253,7 +371,7 @@ InkStrokeStatus InkEngine::endBatch(std::span<const InkStrokeInput> inputs,
           .valid = true,
           .lastValidMovingSpeed = 0.0,
           .normalizedTerminalSpeed = 0.0,
-          .selectedTaperDistance = impl_->brush.styleSnapshot().taper.distance,
+          .selectedTaperDistance = 0.0,
           .remainingArclength = 0.0,
           .taperMultiplier = 1.0,
           .taperedRadius = impl_->brush.modeledPoints().front().radius,
@@ -261,42 +379,34 @@ InkStrokeStatus InkEngine::endBatch(std::span<const InkStrokeInput> inputs,
     impl_->reset();
     return InkStrokeStatus::success();
   }
+  detail::TerminalStyling terminalStyling;
   const InkStrokeStatus status =
-      applyRealInput(*impl_, inputs, Operation::End, true, output, true);
+      applyRealInput(*impl_, inputs, Operation::End, true, output, true,
+                     frameModeledPoints_, true, &terminalStyling);
   if (!status.ok()) return status;
   const auto finalFrameStart = SteadyClock::now();
   clearFrame(output);
   output.type = InkStrokeFrameType::Final;
   output.committedPointCount = impl_->brush.modeledPoints().size();
-  output.modeledPoints = impl_->brush.modeledPoints();
+  if (frameModeledPoints_) output.modeledPoints = impl_->brush.modeledPoints();
   impl_->publishContours(output.committedPointCount, 0, output);
   output.type = InkStrokeFrameType::Final;
   impl_->geometryDurationNanos += elapsedNanos(finalFrameStart);
   output.diagnostics = impl_->diagnosticsSnapshot();
-  const auto styleSnapshot = impl_->brush.styleSnapshot();
-  const auto& taper = styleSnapshot.taper;
-  const double terminalSpeed = styleSnapshot.lastMovingRealSpeed;
-  const double remaining = 0.0;
-  const double untapered = impl_->brush.modeledPoints().empty()
-                               ? 0.0
-                               : impl_->brush.modeledPoints().back().radius;
-  const double terminalRadius =
-      impl_->brush.modeledPoints().empty()
-          ? 0.0
-          : detail::SignatureStrokeStyle::terminalRadiusAt(
-                untapered, remaining, taper.distance, taper.strength,
-                styleSnapshot.minimumTerminalRadius);
   if (impl_->diagnosticsEnabled)
     terminalDiagnostic_ = {
         .valid = !impl_->brush.modeledPoints().empty(),
-        .lastValidMovingSpeed = terminalSpeed,
+        .lastValidMovingSpeed = terminalStyling.speed,
         .normalizedTerminalSpeed =
-            impl_->brush.style().normalizedSpeed(terminalSpeed),
-        .selectedTaperDistance = taper.distance,
-        .remainingArclength = remaining,
-        .taperMultiplier = untapered > 0.0 ? terminalRadius / untapered : 1.0,
-        .taperedRadius = terminalRadius,
-        .exactContact = taper.active()};
+            impl_->brush.style().normalizedSpeed(terminalStyling.speed),
+        .selectedTaperDistance = terminalStyling.taperDistance,
+        .remainingArclength = 0.0,
+        .taperMultiplier = terminalStyling.untaperedRadius > 0.0
+            ? terminalStyling.terminalRadius / terminalStyling.untaperedRadius
+            : 1.0,
+        .taperedRadius = terminalStyling.terminalRadius,
+        .exactContact = terminalStyling.coversContact,
+        .lateralBias = terminalStyling.lateralBias};
   impl_->reset();
   return InkStrokeStatus::success();
 }
@@ -306,7 +416,10 @@ void InkEngine::cancel() { impl_->reset(); }
 InkStrokeStatus InkEngine::replacePredictedInputs(
     std::span<const InkStrokeInput> predictedInputs, double currentTime,
     InkStrokePredictionFrame& output) {
-  return impl_->replacePredictedInputs(predictedInputs, currentTime, output);
+  const auto status =
+      impl_->replacePredictedInputs(predictedInputs, currentTime, output);
+  if (status.ok()) output.dirty = impl_->takeDirty();
+  return status;
 }
 
 }  // namespace margelo::nitro::inksignpdf

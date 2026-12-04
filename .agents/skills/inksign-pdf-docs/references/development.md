@@ -143,7 +143,9 @@ git diff --check -- ':!nitrogen/generated/**'
 ```
 
 Build and connected modes default to `arm64-v8a`. Select `x86_64`
-with `-Abi` if necessary.
+with `-Abi` if necessary. Add `-SourceInkEngine` to build or connected mode to
+compile `core/ink-engine` from the checkout instead of the pinned release
+archive; use it whenever engine C++ changed since the pinned `sourceRevision`.
 
 Use `-Build` with `test-native.ps1` only when the selected native targets need
 building. Use `-RefreshDependencies` with `test-android.ps1` only when cached

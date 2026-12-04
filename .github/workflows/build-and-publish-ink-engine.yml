@@ -18,7 +18,7 @@ permissions:
 
 env:
   INK_ENGINE_NDK: 27.1.12297006
-  INK_ENGINE_API_VERSION: 8
+  INK_ENGINE_API_VERSION: 10
   INK_ENGINE_RELEASE_TAG: ${{ inputs.release_tag }}
 
 jobs:

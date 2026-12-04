@@ -40,7 +40,9 @@ CenterlineState absoluteState(const CurrentInkModeledInput& modeled,
 }  // namespace
 
 CommittedCenterline::CommittedCenterline(CommittedCenterlineConfig config)
-    : modeler_(config.smoothing), predictionWorkspace_(config.smoothing) {
+    : modeler_(config.smoothing, config.logicalDisplayUnitsPerPageUnit),
+      predictionWorkspace_(config.smoothing,
+                           config.logicalDisplayUnitsPerPageUnit) {
   points_.reserve(256);
   normalizedBatchScratch_.reserve(kMaxRealInputBatch);
   rawBatchScratch_.reserve(kMaxRealInputBatch);
@@ -88,6 +90,7 @@ InputStatus CommittedCenterline::replacePredictedInputs(
     std::span<const InkStrokeInput> predictedInputs, double currentTime,
     CommittedCenterlineUpdate& output, std::size_t* acceptedInputCount) {
   output.predictedSuffix.clear();
+  output.predictionBase.reset();
   if (acceptedInputCount != nullptr) *acceptedInputCount = 0;
   if (!normalizer_.inProgress() || !latestRealInput_.has_value()) {
     return {InputStatusCode::NotInProgress,
@@ -142,6 +145,8 @@ InputStatus CommittedCenterline::replacePredictedInputs(
       output.predictedSuffix.push_back(
           absoluteState(predictedModeledScratch_[index], strokeStartTime_));
   }
+  if (const auto& real = modeler_.modeledInputs(); !real.empty())
+    output.predictionBase = absoluteState(real.back(), strokeStartTime_);
   return InputStatus::success();
 }
 
@@ -175,6 +180,7 @@ void CommittedCenterline::fillUpdate(CommittedCenterlineUpdate& output,
   output.modeledRealInputs = std::span<const CurrentInkModeledInput>(modeled)
       .first(realEnd);
   output.predictedSuffix.clear();
+  output.predictionBase.reset();
   lastPublishedStableCount_ = modelState.stableInputCount;
 }
 
@@ -245,7 +251,13 @@ InputStatus CommittedCenterline::processBatch(
     rawBatchScratch_.push_back(makeRawInput(normalizedBatchScratch_[index], strokeStartTime_,
                                sourceStart + index));
   }
-  points_.reserve(points_.size() + normalizedBatchScratch_.size());
+  const auto requiredCapacity = points_.size() + normalizedBatchScratch_.size();
+  if (requiredCapacity > points_.capacity()) {
+    const auto capacity = points_.capacity();
+    const auto doubled = capacity > points_.max_size() / 2
+        ? points_.max_size() : capacity * 2;
+    points_.reserve(std::max(requiredCapacity, doubled));
+  }
   modeler_.extend(
       std::span<const CurrentInkRawInput>(rawBatchScratch_),
       normalizedBatchScratch_.back().time - strokeStartTime_,

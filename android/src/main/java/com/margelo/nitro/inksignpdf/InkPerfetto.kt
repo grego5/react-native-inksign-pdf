@@ -47,6 +47,10 @@ internal class InkPerfetto {
   }
 
   companion object {
+    /** Lets callers skip assembling trace-only values while no trace is recording. */
+    val isEnabled: Boolean
+      get() = Trace.isEnabled()
+
     fun counter(name: String, value: Int) {
       counter(name, value.toLong())
     }

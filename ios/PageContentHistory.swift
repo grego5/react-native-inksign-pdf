@@ -17,8 +17,34 @@ struct InkSignPdfPageContentSnapshot {
   }
 
   func equals(_ other: InkSignPdfPageContentSnapshot) -> Bool {
-    drawing.dataRepresentation() == other.drawing.dataRepresentation() &&
-      textAnnotations == other.textAnnotations
+    textAnnotations == other.textAnnotations && drawing.hasSameContent(as: other.drawing)
+  }
+}
+
+extension PKDrawing {
+  /// Equal drawings serialize identically. Stroke count and bounds reject most
+  /// differences, such as an added stroke, without serializing either drawing.
+  func hasSameContent(as other: PKDrawing) -> Bool {
+    let count = strokes.count
+    guard count == other.strokes.count else { return false }
+    if count == 0 { return true }
+    guard bounds == other.bounds else { return false }
+    return dataRepresentation() == other.dataRepresentation()
+  }
+}
+
+/// The committed drawing a live PencilKit transaction started from.
+struct InkSignPdfDrawingBaseline {
+  let drawing: PKDrawing
+  /// The history and revision that produced `drawing`; an unchanged revision
+  /// of the same history means unchanged content.
+  let history: ObjectIdentifier
+  let revision: UInt64
+
+  init(history: InkSignPdfPageContentHistory) {
+    drawing = history.drawing
+    self.history = ObjectIdentifier(history)
+    revision = history.revision
   }
 }
 
@@ -158,8 +184,22 @@ final class InkSignPdfPageContentHistory {
   @discardableResult
   func recordDrawing(_ next: PKDrawing, replacing baseline: PKDrawing,
                       type: InkSignPdfPageContentActionType = .ink) -> Bool {
-    let current = drawing.dataRepresentation()
-    guard current == baseline.dataRepresentation(), current != next.dataRepresentation() else { return false }
+    guard drawing.hasSameContent(as: baseline) else { return false }
+    return applyDrawing(next, type: type)
+  }
+
+  /// Like `recordDrawing(_:replacing:type:)`, but an unchanged revision proves
+  /// the baseline is current without comparing drawings.
+  @discardableResult
+  func recordDrawing(_ next: PKDrawing, replacing baseline: InkSignPdfDrawingBaseline,
+                      type: InkSignPdfPageContentActionType = .ink) -> Bool {
+    let unchanged = baseline.history == ObjectIdentifier(self) && baseline.revision == revision
+    guard unchanged || drawing.hasSameContent(as: baseline.drawing) else { return false }
+    return applyDrawing(next, type: type)
+  }
+
+  private func applyDrawing(_ next: PKDrawing, type: InkSignPdfPageContentActionType) -> Bool {
+    guard !drawing.hasSameContent(as: next) else { return false }
     if recordHistory {
       let change = InkSignPdfDrawingHistoryChange(before: drawingOverride, after: next)
       drawingOverride = next
@@ -179,7 +219,7 @@ final class InkSignPdfPageContentHistory {
     let old = Dictionary(uniqueKeysWithValues: before.textAnnotations.map { ($0.id, $0) })
     let new = Dictionary(uniqueKeysWithValues: after.textAnnotations.map { ($0.id, $0) })
     let ids = Array(Set(old.keys).union(new.keys)).filter { old[$0] != new[$0] }.sorted()
-    let drawingChanged = before.drawing.dataRepresentation() != after.drawing.dataRepresentation()
+    let drawingChanged = !before.drawing.hasSameContent(as: after.drawing)
     let mayUseBase = !recordHistory || (untracked && !drawingChanged &&
       ids.allSatisfy { !hasRetainedHistory(for: $0) })
     if mayUseBase {

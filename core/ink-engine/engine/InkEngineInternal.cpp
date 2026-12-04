@@ -5,7 +5,9 @@
 namespace margelo::nitro::inksignpdf::detail::engine {
 
 detail::CommittedCenterlineConfig centerlineConfig(const InkStrokeConfig& config) {
-  return {.smoothing = config.smoothing};
+  return {.smoothing = config.smoothing,
+          .logicalDisplayUnitsPerPageUnit =
+              config.logicalDisplayUnitsPerPageUnit};
 }
 
 InkStrokeStatus fromInputStatus(const detail::InputStatus& status) {
@@ -48,8 +50,25 @@ InkEngine::Impl::Impl(const InkStrokeConfig& config)
     : brush(config), centerline(detail::engine::centerlineConfig(config)) {
 }
 
+InkStrokeDirtyBounds InkEngine::Impl::takeDirty() {
+  InkStrokeDirtyBounds result;
+  if (!pendingDirtyFull) {
+    if (const auto& rect = pendingDirty.AsRect()) {
+      result.kind = InkStrokeDirtyKind::Region;
+      result.min = {rect->XMin(), rect->YMin()};
+      result.max = {rect->XMax(), rect->YMax()};
+    } else {
+      result.kind = InkStrokeDirtyKind::Unchanged;
+    }
+  }
+  pendingDirty.Reset();
+  pendingDirtyFull = false;
+  return result;
+}
+
 InkStrokePredictionDiagnostics InkEngine::Impl::diagnosticsSnapshot(
-    std::size_t predictedModeledInputCount) const {
+    std::size_t predictedModeledInputCount,
+    std::optional<Vec2>* realDirection) const {
   InkStrokePredictionDiagnostics diagnostics;
   const auto& modelState = centerline.modelState();
   const auto& modeled = centerline.modeledInputs();
@@ -68,8 +87,9 @@ InkStrokePredictionDiagnostics InkEngine::Impl::diagnosticsSnapshot(
     diagnostics.latestRealRawInput = latest->position;
     diagnostics.latestRealRawTime = latest->time;
     diagnostics.realElapsedTime = latest->time - centerline.strokeStartTime();
-    if (detail::engine::recentRealDirection(centerline.points()))
-      diagnostics.validityFlags |= InkStrokeDiagnosticDirection;
+    const auto direction = detail::engine::recentRealDirection(centerline.points());
+    if (direction) diagnostics.validityFlags |= InkStrokeDiagnosticDirection;
+    if (realDirection != nullptr) *realDirection = direction;
   }
   if (!modeled.empty())
     diagnostics.fullElapsedTime = modeled.back().state.time + centerline.strokeStartTime();
@@ -93,7 +113,12 @@ void InkEngine::Impl::reset() {
   contact.reset();
   brush.reset();
   if (upstream.started()) upstream.reset();
+  realVolatileStates.clear();
+  upstreamShowsPrediction = false;
   revision = 0;
+  brushConsumedStableCount = 0;
+  pendingDirty.Reset();
+  pendingDirtyFull = true;
   modelDurationNanos = 0;
   geometryDurationNanos = 0;
   workStats = {};

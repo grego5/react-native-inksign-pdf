@@ -4,7 +4,12 @@ import android.view.MotionEvent
 
 internal fun ViewerCanvas.handleEditEvent(event: MotionEvent) {
   if (event.flags and MotionEvent.FLAG_CANCELED != 0) {
-    cancelActiveStroke()
+    // A cancelled non-active pointer (e.g. a palm) leaves the stroke intact.
+    if (event.actionMasked != MotionEvent.ACTION_POINTER_UP ||
+      event.getPointerId(event.actionIndex) == activePointerId
+    ) {
+      cancelActiveStroke()
+    }
     return
   }
   when (event.actionMasked) {
@@ -72,7 +77,7 @@ private fun ViewerCanvas.beginStroke(event: MotionEvent) {
   stopPrediction()
   perfetto.sampleReceived(event.eventTime)
 
-  val nativeTime = event.eventTime.toDouble()
+  val nativeTime = InkMotionEventSamples.eventTimeMillis(event)
   val sampleTime = nativeTime * ViewerCanvas.millisToSeconds
   val status = try {
     inkEngine.beginAndRead(
@@ -89,7 +94,11 @@ private fun ViewerCanvas.beginStroke(event: MotionEvent) {
   perfetto.marker("InkSign/real committed")
   activePointerId = event.getPointerId(pointerIndex)
   activeToolType = toolType
-  latestRealEventTimeMillis = event.eventTime
+  realSampleAdmission.begin(
+    mappedPagePoint.x, mappedPagePoint.y, nativeTime,
+    samplePressure, sampleTilt, sampleOrientation,
+  )
+  parent?.requestDisallowInterceptTouchEvent(true)
   beginFrontBufferStroke()
   traceRecorder.input(
     "down", sampleTime, mappedPagePoint.x, mappedPagePoint.y,
@@ -97,12 +106,11 @@ private fun ViewerCanvas.beginStroke(event: MotionEvent) {
   )
 
   applyCommittedFrame(status)
-  requestPredictionNow()
+  replacePrediction()
   if (!submitFrontBufferUpdate()) {
     cancelActiveStroke()
     return
   }
-  invalidate()
 }
 
 private fun ViewerCanvas.moveStroke(event: MotionEvent) {
@@ -118,31 +126,24 @@ private fun ViewerCanvas.moveStroke(event: MotionEvent) {
     return
   }
 
-  val predictionWasVisible = stopPrediction()
   if (!prepareRealInputBatch(event, pointerIndex, terminal = false)) {
-    if (predictionWasVisible && !submitFrontBufferUpdate()) cancelActiveStroke()
+    // Every sample was filtered. A displayed prediction is replaced by the
+    // engine's real contours rather than kept ahead of the real stroke.
+    if (frontBufferComposition.frontBufferBounds().prediction != null &&
+      (!republishRealContours() || !submitFrontBufferUpdate())
+    ) {
+      cancelActiveStroke()
+    }
     return
   }
-  val frame = try {
-    inkEngine.mutateRealBatchAndRead(
-      InkEngine.BATCH_OPERATION_UPDATE,
-      realInputBatch,
-    )
-  } catch (_: InkStrokeMutationException) {
+  if (!applyMoveBatch()) {
     cancelActiveStroke()
     return
   }
-  recordRealBatch(frame, realInputBatch.count)
-  require(frame.type == InkStrokeFrameCodec.COMMITTED_TYPE) {
-    "Move stroke mutation did not return a committed frame"
-  }
-  applyCommittedFrame(frame)
-  requestPredictionNow()
   if (!submitFrontBufferUpdate()) {
     cancelActiveStroke()
     return
   }
-  invalidate()
 }
 
 private fun ViewerCanvas.endStroke(event: MotionEvent) {
@@ -181,7 +182,7 @@ private fun ViewerCanvas.endStroke(event: MotionEvent) {
   val handoffSequence = presentationSequence
   var finalSnapshot: LowLatencyInkFinalSnapshot? = null
   if (frame.contours.isNotEmpty()) {
-    val outline = StrokeOutline.copyOf(frame.contours).withColor(strokeColor())
+    val outline = StrokeOutline.of(frame.contours).withColor(strokeColor())
     // Final geometry becomes durable presentation/history state before the
     // replaceable front-buffer composition is discarded below.
     core.commitInk(DocumentPageContext(documentState.generation, documentState.activePageId()), outline)
@@ -204,7 +205,7 @@ private fun ViewerCanvas.endStroke(event: MotionEvent) {
   clearActivePresentation()
   activePointerId = ViewerCanvas.noPointer
   activeToolType = MotionEvent.TOOL_TYPE_UNKNOWN
-  latestRealEventTimeMillis = null
+  parent?.requestDisallowInterceptTouchEvent(false)
   applyQueuedPen()
   invalidate()
   if (shouldHandoff) {
@@ -248,7 +249,7 @@ private fun ViewerCanvas.appendRealSample(
     event, pointerIndex, historyPosition,
   ) {
       x, y, eventTime, samplePressure, sampleTilt, sampleOrientation ->
-    perfetto.sampleReceived(eventTime)
+    perfetto.sampleReceived(eventTime.toLong())
     if (!documentController.mapPagePoint(x, y, mappedPagePoint)) {
       return@withMotionSample false
     }
@@ -260,38 +261,46 @@ private fun ViewerCanvas.appendRealSample(
     ) {
       return@withMotionSample false
     }
+    val isTerminalSample =
+      terminal && historyPosition == InkMotionEventSamples.CURRENT_SAMPLE_POSITION
+    val admittedTime = realSampleAdmission.admit(
+      mappedPagePoint.x,
+      mappedPagePoint.y,
+      eventTime,
+      samplePressureValue,
+      sampleTiltValue,
+      sampleOrientationValue,
+      isTerminalSample,
+    )
+    if (admittedTime.isNaN()) return@withMotionSample false
     realInputBatch.add(
       mappedPagePoint.x,
       mappedPagePoint.y,
-      eventTime.toDouble(),
+      admittedTime,
       samplePressureValue,
       sampleTiltValue,
       sampleOrientationValue,
     )
     traceRecorder.input(
-      if (terminal && historyPosition == InkMotionEventSamples.CURRENT_SAMPLE_POSITION) {
-        "up"
-      } else {
-        "move"
-      },
-      eventTime.toDouble() * ViewerCanvas.millisToSeconds,
+      if (isTerminalSample) "up" else "move",
+      admittedTime * ViewerCanvas.millisToSeconds,
       mappedPagePoint.x,
       mappedPagePoint.y,
       samplePressureValue,
       sampleTiltValue,
       sampleOrientationValue,
     )
-    latestRealEventTimeMillis = eventTime
     true
   }
 }
 
-private fun ViewerCanvas.recordRealBatch(frame: InkStrokeFrame, sampleCount: Int) {
+internal fun ViewerCanvas.recordRealBatch(frame: InkStrokeFrame, sampleCount: Int) {
   rawRealSampleCount += sampleCount.toLong()
   realBatchCount += 1L
   realNativeMutationCount += 1L
   realFrameCopyCount += 1L
   realFrameDecodeCount += 1L
+  if (!InkPerfetto.isEnabled) return
   InkPerfetto.counter("InkSign raw real samples accepted", rawRealSampleCount)
   InkPerfetto.counter("InkSign real batch size", sampleCount)
   InkPerfetto.counter("InkSign real batch count", realBatchCount)
@@ -303,10 +312,27 @@ private fun ViewerCanvas.recordRealBatch(frame: InkStrokeFrame, sampleCount: Int
   perfetto.marker("InkSign/real batch accepted")
 }
 
-private fun ViewerCanvas.applyCommittedFrame(frame: InkStrokeFrame) {
+internal fun ViewerCanvas.applyCommittedFrame(frame: InkStrokeFrame) {
   InkPerfetto.section("InkSign/apply frame") {
     frontBufferComposition.applyCommittedFrame(frame, presentationGeneration)
   }
+}
+
+internal fun ViewerCanvas.applyPredictionFrame(frame: InkStrokeFrame) {
+  InkPerfetto.section("InkSign/apply frame") {
+    frontBufferComposition.applyPredictionFrame(frame, presentationGeneration)
+  }
+}
+
+/** Replaces any prediction with the engine's authoritative real contours. */
+private fun ViewerCanvas.republishRealContours(): Boolean {
+  val frame = try {
+    inkEngine.republishRealContoursAndRead()
+  } catch (_: InkStrokeMutationException) {
+    return false
+  }
+  applyCommittedFrame(frame)
+  return true
 }
 
 private fun ViewerCanvas.ensureFrontBufferAvailableDuringGesture(): Boolean {

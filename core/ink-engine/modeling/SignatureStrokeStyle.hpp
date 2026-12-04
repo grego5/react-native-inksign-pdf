@@ -17,7 +17,22 @@ class SignatureStrokeStyle {
   static constexpr double kGrowthDistanceResponseStrength = 6.0;
   static constexpr double kContractionDistanceResponseStrength = 2.0;
   static constexpr double kMinimumTerminalRadiusFraction = 0.25;
-  static constexpr double kMaximumTaperDistanceLogical = 48.0;
+  // Longest terminal taper, reached by a saturated lift-off, in brush
+  // diameters: a short uneven spear proportional to the pen. The eased
+  // profile keeps most of this length near full width.
+  static constexpr double kMaximumTaperBrushDiameters = 7.0;
+  // Turning momentum into the lift is measured over this much travel,
+  // independent of the taper length, so the hairpin or curve that launches
+  // a flick still drives the one-sided shave.
+  static constexpr double kTurnLookbackDistanceLogical = 300.0;
+  // Lift-off speeds at or below the deadzone keep a full round cap; the
+  // taper ramps smoothly to full strength at the saturation speed.
+  static constexpr double kTaperSpeedDeadzoneDisplay = 250.0;
+  static constexpr double kTaperSpeedSaturationDisplay = 2400.0;
+  // A weighted 0.5 rad (~29 degree) turn maps to tanh(1) of the full
+  // asymmetry bias, so ordinary curved flicks shave visibly.
+  static constexpr double kReferenceTurnRadians = 0.5;
+  static constexpr double kMaximumTerminalAsymmetry = 0.95;
   struct Taper {
     double distance = 0.0;
     // Continuous terminal attenuation amount in [0, 1].
@@ -26,14 +41,6 @@ class SignatureStrokeStyle {
     bool active() const noexcept {
       return distance > 0.0 && strength > 0.0;
     }
-  };
-
-  struct Snapshot {
-    double lastMovingRealSpeed = 0.0;
-    Taper taper;
-    double maximumTaperDistance = kMaximumTaperDistanceLogical;
-    double minimumTerminalRadius = 0.0;
-    double logicalDisplayUnitsPerPageUnit = 1.0;
   };
 
   SignatureStrokeStyle(double minimumRadius, double maximumRadius,
@@ -48,40 +55,24 @@ class SignatureStrokeStyle {
         logicalDisplayUnitsPerPageUnit_ <= 0.0) {
       throw std::invalid_argument("invalid display scale");
     }
-    refreshTerminalStyle();
   }
 
   double minimumRadius() const noexcept { return minimumRadius_; }
   double maximumRadius() const noexcept { return maximumRadius_; }
-
-  void reset() noexcept {
-    lastMovingRealSpeed_ = 0.0;
-    refreshTerminalStyle();
+  double maximumTaperDistance() const noexcept {
+    return kMaximumTaperBrushDiameters * brushSizePage();
+  }
+  double turnLookbackDistance() const noexcept {
+    return kTurnLookbackDistanceLogical / logicalDisplayUnitsPerPageUnit_;
+  }
+  double minimumTerminalRadius() const noexcept {
+    return minimumRadius_ * kMinimumTerminalRadiusFraction;
   }
 
-  // Zero/stationary and invalid samples do not replace the last moving real
-  // speed. Prediction uses snapshotForSpeed(), never this mutating method.
-  void observeRealSpeed(double speed) noexcept {
-    if (std::isfinite(speed) && speed > 0.0) {
-      lastMovingRealSpeed_ = speed;
-      refreshTerminalStyle();
-    }
-  }
-
-  double lastMovingRealSpeed() const noexcept { return lastMovingRealSpeed_; }
-  const Taper& taper() const noexcept { return taper_; }
-  Snapshot snapshot() const noexcept {
-    return {.lastMovingRealSpeed = lastMovingRealSpeed_,
-            .taper = taper_,
-            .maximumTaperDistance = maximumTaperDistance(),
-            .minimumTerminalRadius = minimumTerminalRadius(),
-            .logicalDisplayUnitsPerPageUnit = logicalDisplayUnitsPerPageUnit_};
-  }
-
-  SignatureStrokeStyle snapshotForSpeed(double speed) const noexcept {
-    SignatureStrokeStyle result = *this;
-    result.observeRealSpeed(speed);
-    return result;
+  Taper taperForSpeed(double speed) const noexcept {
+    const double amount = terminalResponseAmount(speed);
+    return {.distance = maximumTaperDistance() * amount,
+            .strength = amount};
   }
 
   double logicalDisplayUnitsPerPageUnit() const noexcept {
@@ -124,16 +115,23 @@ class SignatureStrokeStyle {
     return -std::expm1(-distancePage / response);
   }
 
+  // Deadzone plus smoothstep: exactly zero for slow stops, exactly one for
+  // saturated flicks, with zero slope at both ends of the ramp.
   double terminalResponseAmount(double speed) const noexcept {
-    const double displaySpeed =
-        std::isfinite(speed) && speed > 0.0
-        ? speed * logicalDisplayUnitsPerPageUnit_
-        : 0.0;
-    if (!(displaySpeed > 0.0) || !std::isfinite(displaySpeed))
-      return displaySpeed > 0.0 ? 1.0 : 0.0;
-    return -std::expm1(-displaySpeed / kVelocityReferenceRate);
+    if (std::isnan(speed) || !(speed > 0.0)) return 0.0;
+    const double displaySpeed = speed * logicalDisplayUnitsPerPageUnit_;
+    const double t = std::clamp(
+        (displaySpeed - kTaperSpeedDeadzoneDisplay) /
+            (kTaperSpeedSaturationDisplay - kTaperSpeedDeadzoneDisplay),
+        0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
   }
 
+  // Radius at `remaining` arclength before the stroke end, measured from the
+  // floor with an eased spear profile (1 - u)^3: it leaves the ordinary
+  // radius with zero slope and zero curvature at the taper entry (u = 1),
+  // keeps 87.5% of the width at the midpoint, then narrows steeply into the
+  // floor, whose round cap keeps the point slightly blunt.
   static double terminalRadiusAt(
       double ordinaryRadius, double remaining, double effectiveDistance,
       double amount, double minimumRadius) noexcept {
@@ -142,17 +140,20 @@ class SignatureStrokeStyle {
       return ordinaryRadius;
     const double u = std::clamp(
         std::max(remaining, 0.0) / effectiveDistance, 0.0, 1.0);
-    const double smooth = u * u * (3.0 - 2.0 * u);
-    const double cubicInfluence = 1.0 - smooth;
-    const double linearInfluence = 1.0 - u;
-    // Higher speed makes the shrink more gradual across the tail by blending
-    // the cubic profile toward an even linear profile.
+    const double influence = (1.0 - u) * (1.0 - u) * (1.0 - u);
     const double speedAmount = std::clamp(amount, 0.0, 1.0);
-    const double influence = cubicInfluence +
-        speedAmount * (linearInfluence - cubicInfluence);
-    const double attenuated = ordinaryRadius *
-        (1.0 - speedAmount * influence);
-    return std::max(std::min(minimumRadius, ordinaryRadius), attenuated);
+    const double floor = std::min(minimumRadius, ordinaryRadius);
+    return floor + (ordinaryRadius - floor) * (1.0 - speedAmount * influence);
+  }
+
+  static double terminalLateralBias(double weightedTurnRadians,
+                                    double taperStrength) noexcept {
+    if (!std::isfinite(weightedTurnRadians) || !std::isfinite(taperStrength) ||
+        !(taperStrength > 0.0))
+      return 0.0;
+    const double raw = std::tanh(weightedTurnRadians / kReferenceTurnRadians);
+    return std::clamp(std::clamp(taperStrength, 0.0, 1.0) * raw,
+                      -kMaximumTerminalAsymmetry, kMaximumTerminalAsymmetry);
   }
 
  private:
@@ -163,27 +164,9 @@ class SignatureStrokeStyle {
     return std::clamp(displaySpeed / kVelocityReferenceRate, 0.0, 1.0);
   }
 
-  double maximumTaperDistance() const noexcept {
-    return kMaximumTaperDistanceLogical /
-        logicalDisplayUnitsPerPageUnit_;
-  }
-
-  double minimumTerminalRadius() const noexcept {
-    return minimumRadius_ * kMinimumTerminalRadiusFraction;
-  }
-
-  void refreshTerminalStyle() noexcept {
-    const double amount = terminalResponseAmount(lastMovingRealSpeed_);
-    taper_ = {.distance = maximumTaperDistance() * amount,
-               .strength = amount};
-  }
-
- private:
   double minimumRadius_ = 0.0;
   double maximumRadius_ = 0.0;
   double logicalDisplayUnitsPerPageUnit_ = 1.0;
-  double lastMovingRealSpeed_ = 0.0;
-  Taper taper_;
 };
 
 }  // namespace margelo::nitro::inksignpdf::detail

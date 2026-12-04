@@ -8,6 +8,8 @@
 using namespace margelo::nitro::inksignpdf;
 
 void checkSignatureBrushOwnership();
+void checkTerminalAsymmetry();
+void checkSpearMaterializer();
 
 namespace {
 
@@ -58,6 +60,8 @@ void feedPrefix(InkEngine& engine, const std::vector<InkStrokeInput>& inputs,
 
 int main() {
   checkSignatureBrushOwnership();
+  checkTerminalAsymmetry();
+  checkSpearMaterializer();
   const InkStrokeConfig config{.minWidth = 2.0,
                              .maxWidth = 4.0,
                              .logicalDisplayUnitsPerPageUnit = 1.0,

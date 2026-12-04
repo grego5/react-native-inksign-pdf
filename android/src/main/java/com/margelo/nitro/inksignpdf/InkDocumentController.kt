@@ -82,6 +82,11 @@ internal class InkDocumentController(
   private var viewportSize = ViewportSize(0.0, 0.0, density)
   private var viewport: PageViewport? = null
   private var pageDimensions: PdfPageDimensions? = null
+    set(value) {
+      field = value
+      pageCoordinates = value?.let(::PageCoordinates)
+    }
+  private var pageCoordinates: PageCoordinates? = null
   private var viewportCommandReady = false
   /** Called on the UI thread when [isViewportCommandReady] changes. */
   var onViewportCommandReadinessChanged: (() -> Unit)? = null
@@ -510,12 +515,10 @@ internal class InkDocumentController(
     requireOnUiThread()
     if (!x.isFinite() || !y.isFinite()) return false
     val currentViewport = viewport ?: return false
-    val currentPage = pageDimensions ?: return false
+    val coordinates = pageCoordinates ?: return false
     currentViewport.viewToPage(x.toDouble(), y.toDouble(), destination)
     if (!destination.isFinite()) return false
-    val raw = PageCoordinates(currentPage).displayToRaw(PagePoint(destination.x, destination.y))
-    destination.set(raw.x, raw.y)
-    val coordinates = PageCoordinates(currentPage)
+    coordinates.displayToRaw(destination.x, destination.y, destination)
     return destination.isFinite() && destination.x >= 0.0 && destination.x <= coordinates.rawWidth &&
       destination.y >= 0.0 && destination.y <= coordinates.rawHeight
   }

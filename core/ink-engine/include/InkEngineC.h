@@ -13,7 +13,7 @@ extern "C" {
 typedef struct InkEngineOpaque InkEngineOpaque;
 typedef InkEngineOpaque *InkEngineRef;
 
-#define INK_ENGINE_API_VERSION 8u
+#define INK_ENGINE_API_VERSION 10u
 #define INK_ENGINE_MAX_REAL_INPUT_BATCH 256u
 #define INK_ENGINE_BATCH_OPERATION_UPDATE 1u
 #define INK_ENGINE_BATCH_OPERATION_END 2u
@@ -76,6 +76,17 @@ typedef enum InkEnginePredictionSuppressionReason {
   InkEnginePredictionSuppressionReasonModelNoUnstableOutput = 5,
 } InkEnginePredictionSuppressionReason;
 
+/* How much of the page changed since the previously returned frame. */
+typedef enum InkEngineDirtyKind {
+  /* Unknown: repaint the previous and current stroke bounds. */
+  InkEngineDirtyFull = 0,
+  /* Only [dirtyMin, dirtyMax] in page units changed, including geometry that
+   * was removed. */
+  InkEngineDirtyRegion = 1,
+  /* No geometry changed. */
+  InkEngineDirtyUnchanged = 2,
+} InkEngineDirtyKind;
+
 typedef enum InkEngineDiagnosticValidity {
   InkEngineDiagnosticNone = 0,
   InkEngineDiagnosticLatestRealRaw = 1u << 0,
@@ -136,9 +147,12 @@ typedef struct InkEnginePredictionDiagnostics {
 } InkEnginePredictionDiagnostics;
 
 /*
- * A borrowed view into the engine's reusable frame buffers. Pointers remain
- * valid until the next mutating engine call, cancel, or destroy. Consumers
- * must copy the cubic paths they retain before making another call.
+ * A borrowed view into the engine's reusable frame buffers; segments may point
+ * directly at the engine's contour storage. Pointers remain valid until the
+ * next mutating engine call, cancel, or destroy. Consumers must copy the cubic
+ * paths they retain before making another call. The dirty fields describe
+ * this frame relative to the previous successfully returned frame; a failed
+ * mutation carries its changes into the next one.
  */
 typedef struct InkEngineFrameView {
   uint32_t type;
@@ -148,6 +162,9 @@ typedef struct InkEngineFrameView {
   size_t segmentCount;
   const InkEngineCubicContourRecord *contours;
   size_t contourCount;
+  uint32_t dirtyKind;
+  InkEnginePoint dirtyMin;
+  InkEnginePoint dirtyMax;
 
   InkEnginePredictionDiagnostics diagnostics;
 
@@ -183,6 +200,21 @@ int32_t ink_engine_replace_predicted_inputs(
     const InkEngineInput *inputs,
     size_t input_count,
     double current_time) INK_ENGINE_NOEXCEPT;
+/* Mutates one ordered batch of real Move inputs, then replaces the
+ * presentation-only prediction from predicted Move inputs. The frame is a
+ * Prediction frame when prediction produced contours; otherwise it is the
+ * complete Committed frame of the real stroke, and the diagnostics'
+ * suppressionReason says why. A rejected prediction does not fail the call.
+ * Input arrays are borrowed for the duration of the call. */
+int32_t ink_engine_mutate_batch_with_prediction(
+    InkEngineRef engine,
+    const InkEngineInput *real_inputs,
+    size_t real_count,
+    const InkEngineInput *predicted_inputs,
+    size_t predicted_count,
+    double current_time) INK_ENGINE_NOEXCEPT;
+/* Discards any prediction and publishes the active stroke's Committed frame. */
+int32_t ink_engine_republish_real_contours(InkEngineRef engine) INK_ENGINE_NOEXCEPT;
 void ink_engine_cancel(InkEngineRef engine) INK_ENGINE_NOEXCEPT;
 
 const InkEngineFrameView *ink_engine_frame(InkEngineRef engine) INK_ENGINE_NOEXCEPT;

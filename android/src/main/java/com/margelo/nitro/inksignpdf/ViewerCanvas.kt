@@ -49,11 +49,6 @@ internal class ViewerCanvas(
     internal const val millisToSeconds = 0.001
   }
 
-  internal data class PredictionReplacementEffect(
-    val previousBounds: InkBounds?,
-    val currentBounds: InkBounds?,
-  )
-
   private val backgroundColor = Color.rgb(0xD0, 0xD0, 0xD0)
   private val pagePreviewPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
     isFilterBitmap = true
@@ -198,8 +193,7 @@ internal class ViewerCanvas(
   internal var activePointerId = noPointer
   internal var activeToolType = MotionEvent.TOOL_TYPE_UNKNOWN
   internal val stylusSampleFrame = InkStylusSampleFrame()
-  internal var latestRealEventTimeMillis: Long? = null
-  internal var predictedLastEventTimeMillis = 0.0
+  internal val realSampleAdmission = RealSampleAdmission()
   internal val mappedPagePoint = MutablePagePoint()
   internal var pen = PenConfiguration.DEFAULT
   internal var queuedPen: PenConfiguration? = null
@@ -984,8 +978,6 @@ internal class ViewerCanvas(
           (lowLatencyInk.handoffDiagnostics()?.staleCallbackCount ?: 0L),
       retainedCommittedContourCount = rolling.committedContourCount,
       retainedPredictionContourCount = rolling.predictionContourCount,
-      stableBoundarySubmitted = 0L,
-      stableBoundaryAcknowledged = 0L,
       lastCancellationReason = lastCancellationReason,
     )
   }
@@ -1251,7 +1243,6 @@ internal class ViewerCanvas(
     if (!frontBufferComposition.acknowledgePresentation(
         acknowledgement.generation,
         acknowledgement.sequence,
-        acknowledgement.stableBoundary,
       )
     ) return
     latestFrontBufferAcknowledgedSequence = acknowledgement.sequence

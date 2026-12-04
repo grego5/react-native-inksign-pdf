@@ -17,5 +17,6 @@
   Ink/Abseil sources. A verified cache can be reused offline; a missing or
   invalid cache requires access to the pinned GitHub Release.
 - Repository developers can compile checked-out sources with
-  `-PReactNativeInkSignPdf_useSourceInkEngine=true`. Consumer builds use the
-  pinned release by default.
+  `-PReactNativeInkSignPdf_useSourceInkEngine=true` (`tools\test-android.ps1`
+  `-SourceInkEngine`). Consumer builds use the pinned release by default, so
+  engine changes reach consumers only after a new archive is published.

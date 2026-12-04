@@ -1,7 +1,9 @@
 package com.margelo.nitro.inksignpdf
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LowLatencyInkDirtyRegionTest {
@@ -70,5 +72,15 @@ class LowLatencyInkDirtyRegionTest {
         viewHeight = 24,
       ),
     )
+  }
+
+  @Test
+  fun emptyRegionsAddNoAreaToUnionsAndAreContainedEverywhere() {
+    val empty = InkDirtyRegion(0, 0, 0, 0)
+    val region = InkDirtyRegion(117, 376, 143, 402)
+    assertEquals(region, empty.union(region))
+    assertEquals(region, region.union(empty))
+    assertTrue(region.contains(empty))
+    assertFalse(region.contains(InkDirtyRegion(0, 0, 1, 1)))
   }
 }
