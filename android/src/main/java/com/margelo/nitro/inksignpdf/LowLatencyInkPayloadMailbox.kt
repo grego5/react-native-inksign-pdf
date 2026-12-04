@@ -36,9 +36,9 @@ internal class LowLatencyInkPayloadMailbox {
       pendingRequest = request
       publishedPayloadCount += 1L
       peakPendingPayloadCount = max(peakPendingPayloadCount, 1)
-      snapshotLocked()
+      traceSnapshotLocked()
     }
-    report(snapshot)
+    snapshot?.let(::report)
     return token
   }
 
@@ -49,9 +49,9 @@ internal class LowLatencyInkPayloadMailbox {
         pendingToken = null
         pendingRequest = null
       }
-      snapshotLocked()
+      traceSnapshotLocked()
     }
-    report(snapshot)
+    snapshot?.let(::report)
   }
 
   /** Resolve exactly one published payload and transfer its ownership to the worker callback. */
@@ -70,9 +70,9 @@ internal class LowLatencyInkPayloadMailbox {
         resolvedPayloadCount += 1L
         request
       }
-      resolved to snapshotLocked()
+      resolved to traceSnapshotLocked()
     }
-    report(result.second)
+    result.second?.let(::report)
     return result.first
   }
 
@@ -83,9 +83,9 @@ internal class LowLatencyInkPayloadMailbox {
         executingToken = null
         executingRequest = null
       }
-      snapshotLocked()
+      traceSnapshotLocked()
     }
-    report(snapshot)
+    snapshot?.let(::report)
   }
 
   /** Drop queued and executing ownership during reset, cancellation, release, or disposal. */
@@ -95,14 +95,17 @@ internal class LowLatencyInkPayloadMailbox {
       pendingRequest = null
       executingToken = null
       executingRequest = null
-      snapshotLocked()
+      traceSnapshotLocked()
     }
-    report(snapshot)
+    snapshot?.let(::report)
   }
 
   fun diagnostics(): LowLatencyInkPayloadDiagnostics = synchronized(lock) {
     snapshotLocked()
   }
+
+  private fun traceSnapshotLocked(): LowLatencyInkPayloadDiagnostics? =
+    if (InkPerfetto.isEnabled) snapshotLocked() else null
 
   private fun snapshotLocked() = LowLatencyInkPayloadDiagnostics(
     publishedPayloadCount = publishedPayloadCount,

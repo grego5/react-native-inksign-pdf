@@ -5,15 +5,23 @@
 
 namespace margelo::nitro::inksignpdf {
 
+void InkEngine::Impl::restoreRealTail() {
+  if (!upstreamShowsPrediction) return;
+  extendUpstream(absl::Span<const UpstreamStrokeGeometry::BrushTipState>(),
+                 realVolatileStates);
+  upstreamShowsPrediction = false;
+}
+
 void InkEngine::Impl::publishContours(
     std::size_t committedPointCount, std::size_t modeledPointStart,
     InkStrokeFrame& output) {
   detail::ScopedPerfettoTrace trace("InkSign/C++ contour publication");
-  auto contours = extractUpstreamContours(upstream, committedPointCount);
+  workStats.contourCapacityGrowth +=
+      extractUpstreamContours(upstream, committedPointCount, output.contours);
+  ++workStats.contourExtractions;
   output.type = InkStrokeFrameType::Committed;
   output.committedPointCount = committedPointCount;
   output.modeledPointStart = modeledPointStart;
-  output.contours = std::move(contours);
   ++revision;
   output.revision = revision;
   detail::perfettoCounter("InkSign C++ contour count", output.contours.size());

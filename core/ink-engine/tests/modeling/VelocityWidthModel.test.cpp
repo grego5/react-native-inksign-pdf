@@ -163,12 +163,58 @@ int main() {
   CHECK(near(periodicTurn.turnFactor,
              referenceTurnFactor({100.0, 0.0}, {-100.0, 0.0}, 1.0 / 180.0)));
   CHECK(near(periodicTurn.turnFactor, 1.0));
+  // A direction change is not measured until the minimum span has elapsed;
+  // until then the previous factor holds.
   VelocityWidthModel tinyDt(style);
   tinyDt.begin(point(InkStrokeEventType::Down, 0.0, 0.0), {100.0, 0.0});
   const auto tiny = tinyDt.update(point(InkStrokeEventType::Move, 1.0, 1e-12),
                                   {0.0, 100.0});
-  CHECK(near(tiny.turnFactor,
-             referenceTurnFactor({100.0, 0.0}, {0.0, 100.0}, 1e-12)));
+  CHECK(tiny.turnFactor == 1.0);
+
+  // 360 Hz sub-pixel steps whose quantized direction wobbles by +/-10 degrees
+  // would collapse a per-sample turn rate. Measured over the minimum travel,
+  // the same wobble leaves the factor near one.
+  {
+    constexpr double dt = 1.0 / 360.0;
+    constexpr double step = 0.1;
+    constexpr double wobble = 10.0 * 3.14159265358979323846 / 180.0;
+    const double speed = step / dt;
+    VelocityWidthModel jitter(style);
+    jitter.begin(point(InkStrokeEventType::Down, 0.0, 0.0), {speed, 0.0});
+    double minimumFactor = 1.0;
+    for (int index = 1; index <= 60; ++index) {
+      const double angle = index % 2 == 0 ? wobble : -wobble;
+      const auto result = jitter.update(
+          point(InkStrokeEventType::Move, step * index, dt * index),
+          {speed * std::cos(angle), speed * std::sin(angle)});
+      minimumFactor = std::min(minimumFactor, result.turnFactor);
+    }
+    CHECK(referenceTurnFactor({std::cos(wobble), std::sin(wobble)},
+                              {std::cos(wobble), -std::sin(wobble)}, dt) < 0.5);
+    CHECK(minimumFactor > 0.9);
+
+    // A real right-angle turn at writing speed still narrows the target.
+    constexpr double fastStep = 2.8;
+    const double fastSpeed = fastStep / dt;
+    VelocityWidthModel turning(style);
+    turning.begin(point(InkStrokeEventType::Down, 0.0, 0.0), {fastSpeed, 0.0});
+    VelocityWidthPoint straightRun;
+    for (int index = 1; index <= 4; ++index) {
+      straightRun = turning.update(
+          point(InkStrokeEventType::Move, fastStep * index, dt * index),
+          {fastSpeed, 0.0});
+    }
+    CHECK(straightRun.turnFactor == 1.0);
+    VelocityWidthPoint turned;
+    for (int index = 1; index <= 2; ++index) {
+      turned = turning.update(
+          point(InkStrokeEventType::Move, fastStep * 4.0, dt * (4 + index),
+                fastStep * index),
+          {0.0, fastSpeed});
+    }
+    CHECK(turned.turnFactor < 0.1);
+    CHECK(turned.targetRadius < straightRun.targetRadius);
+  }
 
   // Page-space scaling preserves displayed widths when both the page
   // geometry and configured radii are converted consistently.

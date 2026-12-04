@@ -169,12 +169,14 @@ final class ViewerCanvas: HybridInkSignViewSpec {
   var doubleTap: DoubleTapOptions?
   var currentPen = PenValue()
   var queuedPen: PenValue?
-  var activeDrawingBaseline: InkSignPdfPageContentSnapshot?
+  var activeDrawingBaseline: InkSignPdfDrawingBaseline?
   var activeDrawingPageToOverlayTransform: CGAffineTransform?
   var activeDrawingTransactionID: UInt64?
   var activeDrawingContext: InkSignPdfCorePageContext?
   var pendingDrawingTransactionID: UInt64?
-  var endedDrawingBaseline: InkSignPdfPageContentSnapshot?
+  var endedDrawingBaseline: InkSignPdfDrawingBaseline?
+  /// The committed drawing the canvas shows without live ink, if known.
+  var installedCommittedDrawing: InstalledCommittedDrawing?
   var endedDrawingPageToOverlayTransform: CGAffineTransform?
   var endedDrawingTransactionID: UInt64?
   var endedDrawingContext: InkSignPdfCorePageContext?
@@ -388,6 +390,7 @@ final class ViewerCanvas: HybridInkSignViewSpec {
       self.textInteractionOverlay.dispose()
       self.canvasView.delegate = nil
       self.canvasView.drawing = PKDrawing()
+      self.installedCommittedDrawing = nil
       if let observer = self.backgroundObserver {
         NotificationCenter.default.removeObserver(observer)
         self.backgroundObserver = nil

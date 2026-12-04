@@ -177,6 +177,69 @@ LiveStrokeResult runLiveStroke(InkEngine& engine, InkStrokeFrame& frame,
   return {.work = work, .contourChecksum = checksum};
 }
 
+// Live updates are untapered, so an accelerating stroke's lift tapers back
+// past the fixed frontier and end() re-extrudes the stroke once. That cost is
+// linear in stroke length.
+double finishMilliseconds(int sampleCount) {
+  double best = 1e300;
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    InkEngine engine({.smoothing = 0.4});
+    engine.enableDiagnostics(true);
+    InkStrokeFrame frame;
+    CHECK(engine.begin({.eventType = InkStrokeEventType::Down,
+                        .position = {0, 0}, .time = 0}, frame).ok());
+    double x = 0.0;
+    for (int index = 1; index <= sampleCount; ++index) {
+      x += 0.5 + 6.0 * index / sampleCount;
+      CHECK(engine.update({.eventType = InkStrokeEventType::Move,
+                           .position = {x, std::sin(index * 0.02) * 30.0},
+                           .time = index / 360.0}, frame).ok());
+    }
+    const auto start = std::chrono::steady_clock::now();
+    CHECK(engine.end({.eventType = InkStrokeEventType::Up,
+                      .position = {x + 7.0, std::sin((sampleCount + 1) * 0.02) * 30.0},
+                      .time = (sampleCount + 1) / 360.0}, frame).ok());
+    best = std::min(best, std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - start).count());
+    CHECK(frame.isFinal());
+    CHECK(frame.contours.size() == 1);
+    CHECK(frame.contours.front().path.closed);
+    CHECK(engine.terminalDiagnostic().selectedTaperDistance > 0.0);
+  }
+  return best;
+}
+
+// A dense slow stroke (sub-pixel 360 Hz steps) keeps live volatile work to
+// the centerline smoothing horizon and coalesces its outline.
+void checkDenseSlowStroke() {
+  InkEngine engine({.smoothing = 0.4});
+  InkStrokeFrame frame;
+  CHECK(engine.begin({.eventType = InkStrokeEventType::Down,
+                      .position = {0, 0}, .time = 0}, frame).ok());
+  constexpr int kMoves = 720;
+  std::uint64_t maximumTipsPerUpdate = 0;
+  std::uint64_t previousTips = engine.workStats().tipStatesMaterialized;
+  for (int index = 1; index <= kMoves; ++index) {
+    CHECK(engine.update({.eventType = InkStrokeEventType::Move,
+                         .position = {index * 0.08,
+                                      (index % 3) * 0.02 + std::sin(index * 0.01) * 4.0},
+                         .time = index / 360.0}, frame).ok());
+    const std::uint64_t tips = engine.workStats().tipStatesMaterialized;
+    maximumTipsPerUpdate = std::max(maximumTipsPerUpdate, tips - previousTips);
+    previousTips = tips;
+  }
+  CHECK(engine.end({.eventType = InkStrokeEventType::Up,
+                    .position = {kMoves * 0.08, std::sin(kMoves * 0.01) * 4.0},
+                    .time = (kMoves + 1) / 360.0}, frame).ok());
+  std::size_t segments = 0;
+  for (const auto& contour : frame.contours) segments += contour.path.segments.size();
+  std::cout << "dense slow stroke " << kMoves << " moves, max live tips/update "
+            << maximumTipsPerUpdate << ", final outline segments " << segments
+            << "\n";
+  CHECK(maximumTipsPerUpdate <= 16);
+  CHECK(segments < kMoves / 4);
+}
+
 int main() {
   std::vector<RunResult> runs;
   for (const int sampleCount : {64, 128, 256, 512, 1024}) {
@@ -194,13 +257,22 @@ int main() {
   }
 
   CHECK(runs.back().checksum != 0);
-  CHECK(runs.back().styleStatesProcessed <
-        static_cast<std::uint64_t>(runs.back().modeledPoints) * 160);
   CHECK(runs.back().p95Microseconds <
         runs[runs.size() - 2].p95Microseconds * 2.0);
   CHECK(runs.back().tipStatesMaterialized >=
         runs.back().styleStatesProcessed);
-  CHECK(runs.back().boundarySearches > 0);
+  // No live taper: tip states are fixed as soon as their input is stable,
+  // and the trough search runs only at finish.
+  CHECK(runs.back().styleStatesProcessed <
+        static_cast<std::uint64_t>(runs.back().modeledPoints) * 4);
+  CHECK(runs.back().boundarySearches == 0);
+
+  const double finish250 = finishMilliseconds(250);
+  const double finish500 = finishMilliseconds(500);
+  std::cout << "finish re-extrusion 250/500 points: " << finish250 << "/"
+            << finish500 << " ms\n";
+  CHECK(finish500 < finish250 * 4.0 + 1.0);
+  checkDenseSlowStroke();
 
   InkEngine warmed;
   InkStrokeFrame warmedFrame;
@@ -281,6 +353,46 @@ int main() {
   CHECK(warmed.end({.eventType = InkStrokeEventType::Up,
                     .position = {7, 4}, .time = 1.4},
                    repeatedPredictionFrame).ok());
+
+  // A predicted move extracts the full stroke contour once through the fused
+  // call, against twice through update + prediction replacement.
+  auto extractionsPerPredictedMove = [&warmed](bool fusedMove) {
+    InkStrokeFrame moveFrame;
+    InkStrokePredictionFrame movePrediction;
+    CHECK(warmed.begin({.eventType = InkStrokeEventType::Down,
+                        .position = {0, 0}, .time = 2.0}, moveFrame).ok());
+    constexpr int kMoves = 16;
+    std::uint64_t before = 0;
+    for (int move = 1; move <= kMoves + 1; ++move) {
+      if (move == 2) before = warmed.workStats().contourExtractions;
+      const double time = 2.0 + move * 0.01;
+      const InkStrokeInput real{.eventType = InkStrokeEventType::Move,
+                                .position = {move * 2.0, move * 0.5}, .time = time};
+      const std::array<InkStrokeInput, 1> predicted{
+          InkStrokeInput{.eventType = InkStrokeEventType::Move,
+                         .position = {move * 2.0 + 1.0, move * 0.5 + 0.25},
+                         .time = time + 0.005}};
+      if (fusedMove) {
+        CHECK(warmed.updateBatchWithPrediction(
+            std::span<const InkStrokeInput>(&real, 1), predicted, time,
+            moveFrame).ok());
+        CHECK(moveFrame.type == InkStrokeFrameType::Prediction);
+      } else {
+        CHECK(warmed.update(real, moveFrame).ok());
+        CHECK(warmed.replacePredictedInputs(predicted, time, movePrediction).ok());
+        CHECK(!movePrediction.contours.empty());
+      }
+    }
+    const std::uint64_t extractions = warmed.workStats().contourExtractions - before;
+    warmed.cancel();
+    return static_cast<double>(extractions) / kMoves;
+  };
+  const double separateExtractions = extractionsPerPredictedMove(false);
+  const double fusedExtractions = extractionsPerPredictedMove(true);
+  std::cout << "contour extractions per predicted move: separate "
+            << separateExtractions << ", fused " << fusedExtractions << "\n";
+  CHECK(separateExtractions == 2.0);
+  CHECK(fusedExtractions == 1.0);
 
   detail::CurrentInkInputModeler predictionModeler(0.4);
   detail::CurrentInkInputModeler predictionWorkspace(0.4);

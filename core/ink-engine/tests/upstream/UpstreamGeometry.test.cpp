@@ -6,10 +6,10 @@
 #include <vector>
 
 #include "absl/types/span.h"
-#include "ink/strokes/primitives/brush_tip_extruder.h"
-#include "ink/strokes/primitives/brush_tip_extrusion.h"
-#include "ink/strokes/primitives/constrain_brush_tip_extrusion.h"
-#include "ink/strokes/primitives/stroke_vertex.h"
+#include "ink/strokes/internal/brush_tip_extruder.h"
+#include "ink/strokes/internal/brush_tip_extrusion.h"
+#include "ink/strokes/internal/constrain_brush_tip_extrusion.h"
+#include "ink/strokes/internal/stroke_vertex.h"
 
 namespace {
 

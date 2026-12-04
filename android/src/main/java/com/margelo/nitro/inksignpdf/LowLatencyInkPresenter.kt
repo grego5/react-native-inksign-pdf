@@ -725,6 +725,7 @@ internal class LowLatencyInkPresenter(
   }
 
   private fun reportLifecycle(event: String, marker: String? = null) {
+    if (!InkPerfetto.isEnabled) return
     val currentView = overlay
     val actualViewAttached = currentView?.isAttachedToWindow == true
     val actualSurfaceValid = currentView?.let(surfaceValidity) == true

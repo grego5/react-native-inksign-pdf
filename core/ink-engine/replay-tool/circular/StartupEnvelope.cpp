@@ -1,5 +1,5 @@
-#include "circular/StartupEnvelope.hpp"
-#include "circular/CubicBezierMath.hpp"
+#include "ink-engine/replay-tool/circular/StartupEnvelope.hpp"
+#include "ink-engine/replay-tool/circular/CubicBezierMath.hpp"
 
 #include <algorithm>
 #include <array>

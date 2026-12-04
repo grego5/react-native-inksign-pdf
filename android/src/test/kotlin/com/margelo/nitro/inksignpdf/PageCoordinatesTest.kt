@@ -5,6 +5,21 @@ import org.junit.Test
 
 class PageCoordinatesTest {
   @Test
+  fun allocationFreeDisplayToRawMatchesPointMappingForEveryRotation() {
+    val displayPoints = listOf(PagePoint(0.0, 0.0), PagePoint(17.5, 42.25), PagePoint(200.0, 100.0))
+    val destination = MutablePagePoint()
+    for (rotation in 0..3) {
+      val coordinates = PageCoordinates(PdfPageDimensions(240.0, 320.0, rotation))
+      displayPoints.forEach { point ->
+        val expected = coordinates.displayToRaw(point)
+        coordinates.displayToRaw(point.x, point.y, destination)
+        assertEquals(expected.x, destination.x, 0.0)
+        assertEquals(expected.y, destination.y, 0.0)
+      }
+    }
+  }
+
+  @Test
   fun quarterTurnTransformsRoundTripContentPointsAndRectangles() {
     val cases = listOf(
       Triple(PdfPageDimensions(320.0, 240.0, 0), PagePoint(0.0, 0.0), PagePoint(0.0, 0.0)),

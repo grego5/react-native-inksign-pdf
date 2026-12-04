@@ -29,6 +29,19 @@ internal class PageCoordinates(private val page: PdfPageDimensions) {
     return PagePoint(mapped.x, mapped.y)
   }
 
+  private val cachedDisplayToRaw by lazy(LazyThreadSafetyMode.NONE) {
+    rawToDisplayTransform.inverse()
+  }
+
+  /** Allocation-free [displayToRaw] for hot-path input mapping. */
+  fun displayToRaw(x: Double, y: Double, destination: MutablePagePoint) {
+    val transform = cachedDisplayToRaw
+    destination.set(
+      transform.a * x + transform.c * y + transform.tx,
+      transform.b * x + transform.d * y + transform.ty,
+    )
+  }
+
   fun rawToDisplay(rect: PageRect): PageRect = mapRect(rect, ::rawToDisplay)
 
   fun displayToRaw(rect: PageRect): PageRect = mapRect(rect, ::displayToRaw)

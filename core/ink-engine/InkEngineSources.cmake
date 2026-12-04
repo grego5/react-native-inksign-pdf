@@ -13,6 +13,7 @@ set(INKSIGN_INK_ENGINE_SOURCES
   ${CMAKE_CURRENT_LIST_DIR}/input/InputNormalizer.cpp
   ${CMAKE_CURRENT_LIST_DIR}/modeling/VelocityWidthModel.cpp
   ${CMAKE_CURRENT_LIST_DIR}/modeling/SignatureBrushTipModeler.cpp
+  ${CMAKE_CURRENT_LIST_DIR}/modeling/SpearMaterializer.cpp
 )
 
 set(INKSIGN_UPSTREAM_GEOMETRY_SOURCES

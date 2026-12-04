@@ -16,4 +16,10 @@ StrokeContourCollection extractUpstreamContours(
 StrokeContourCollection extractUpstreamContours(
     const UpstreamStrokeGeometry& geometry, std::size_t sourceEnd);
 
+// Refills output in place, reusing its contours and their segment storage.
+// Returns how many contour or segment vectors had to grow.
+std::size_t extractUpstreamContours(const UpstreamStrokeGeometry& geometry,
+                                    std::size_t sourceEnd,
+                                    StrokeContourCollection& output);
+
 }  // namespace margelo::nitro::inksignpdf

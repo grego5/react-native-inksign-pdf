@@ -54,6 +54,15 @@ class JInkEngine final : public jni::HybridClass<JInkEngine> {
       jint inputCount,
       jdouble currentTime,
       jni::alias_ref<jni::JByteBuffer> buffer) noexcept;
+  jint mutateBatchWithPredictionAndCopy(
+      jni::alias_ref<jni::JByteBuffer> realBuffer,
+      jint realCount,
+      jni::alias_ref<jni::JByteBuffer> predictedBuffer,
+      jint predictedCount,
+      jdouble currentTime,
+      jni::alias_ref<jni::JByteBuffer> buffer) noexcept;
+  jint republishRealContoursAndCopy(
+      jni::alias_ref<jni::JByteBuffer> buffer) noexcept;
   void close() noexcept;
 
   ~JInkEngine() override;

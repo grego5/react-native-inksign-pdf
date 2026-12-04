@@ -50,9 +50,12 @@ struct CurrentInkModelState {
 // and seconds types. The production owner stores raw real input permanently.
 // Prediction uses a reusable owner-local workspace; `smoothing` maps to a
 // 0-25 ms averaging window, and zero retains the exact raw positions.
+// Smoothed samples closer than a minimum display step are merged, so
+// high-rate sub-pixel digitizer steps do not become separate states.
 class CurrentInkInputModeler {
  public:
-  explicit CurrentInkInputModeler(double smoothing = 0.0);
+  explicit CurrentInkInputModeler(double smoothing = 0.0,
+                                  double logicalDisplayUnitsPerPageUnit = 1.0);
 
   void start();
   void extend(std::span<const CurrentInkRawInput> realInputs,
@@ -93,11 +96,15 @@ class CurrentInkInputModeler {
   void rebuild(std::span<const CurrentInkRawInput> predictedInputs,
                bool finish);
   void modelRealInputs(std::span<const CurrentInkRawInput> inputs,
+                       const CenterlineState* anchor,
                        std::vector<ModeledSample>& samples) const;
   void appendPredictedInputs(std::span<const CurrentInkRawInput> predictedInputs,
+                             const CenterlineState* anchor,
                              std::vector<ModeledSample>& samples) const;
   void appendModeledSample(std::vector<ModeledSample>& samples,
+                           const CenterlineState* anchor,
                            ModeledSample sample, bool forceEndpoint) const;
+  bool stationaryShortGapTerminal() const noexcept;
   ModeledSample modelAt(std::span<const CurrentInkRawInput> inputs,
                         double elapsedTime, std::size_t& startIndex,
                         std::size_t& endIndex) const;
@@ -110,16 +117,24 @@ class CurrentInkInputModeler {
                                    double elapsedTime);
   static double interpolateValue(double first, double second, double amount);
   static bool hasValue(double value) noexcept;
-  static bool withinEpsilon(Vec2 first, Vec2 second) noexcept;
+  bool withinEpsilon(Vec2 first, Vec2 second) const noexcept;
   template <typename Value>
   void reserveScratch(std::vector<Value>& scratch, std::size_t required) const;
 
   CurrentInkModelState state_;
   double smoothing_ = 0.0;
   double halfWindowSeconds_ = 0.0;
+  double positionEpsilon_ = kPositionEpsilon;
   static constexpr double kMaxWindowSeconds = 0.025;
   static constexpr double kUpsamplingPeriodSeconds = 1.0 / 180.0;
   static constexpr double kPositionEpsilon = 0.01;
+  // Smallest smoothed step kept, in logical display units. A 360 Hz
+  // digitizer moving slowly reports 0.05-0.1 unit steps whose quantized
+  // direction would otherwise read as velocity and turn noise.
+  static constexpr double kMinStepDisplayUnits = 0.35;
+  // Android repeats the last position in ACTION_UP a few milliseconds after
+  // the final move. Within this gap the repeat is a lift, not a stop.
+  static constexpr double kMaxStationaryUpGapSeconds = 0.015;
   static constexpr std::size_t kMaxUpsampleDivisions = 100;
   Vec2 lastRealMovingVelocity_;
   std::vector<CurrentInkRawInput> realInputs_;

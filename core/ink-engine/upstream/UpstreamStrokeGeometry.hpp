@@ -6,11 +6,11 @@
 
 #include "ink/geometry/envelope.h"
 #include "ink/geometry/mutable_mesh.h"
-#include "ink/strokes/primitives/brush_tip_extruder.h"
-#include "ink/strokes/primitives/brush_tip_state.h"
-#include "ink/strokes/primitives/stroke_vertex.h"
-#include "ink/strokes/primitives/stroke_outline.h"
-#include "ink/strokes/primitives/stroke_shape_update.h"
+#include "ink/strokes/internal/brush_tip_extruder.h"
+#include "ink/strokes/internal/brush_tip_state.h"
+#include "ink/strokes/internal/stroke_vertex.h"
+#include "ink/strokes/internal/stroke_outline.h"
+#include "ink/strokes/internal/stroke_shape_update.h"
 
 namespace margelo::nitro::inksignpdf {
 

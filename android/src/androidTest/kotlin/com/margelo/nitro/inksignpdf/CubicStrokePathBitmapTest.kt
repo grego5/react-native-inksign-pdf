@@ -92,7 +92,7 @@ class CubicStrokePathBitmapTest {
                 InkStrokeFrameCodec.COMMITTED_TYPE,
                 1L,
                 0L,
-                overlappingOppositeContours(),
+                overlappingOppositeContours().map(CubicStrokePathBuilder::buildData),
             )
         })
         val request = composition.buildFrontBufferRequest(

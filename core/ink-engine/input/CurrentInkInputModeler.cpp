@@ -24,9 +24,17 @@ std::size_t modeledSourceIdentity(std::size_t rawSourceIndex,
 
 }  // namespace
 
-CurrentInkInputModeler::CurrentInkInputModeler(double smoothing)
+CurrentInkInputModeler::CurrentInkInputModeler(
+    double smoothing, double logicalDisplayUnitsPerPageUnit)
     : smoothing_(std::clamp(smoothing, 0.0, 1.0)) {
   halfWindowSeconds_ = smoothing_ * kMaxWindowSeconds * 0.5;
+  // Unsmoothed input keeps exact raw positions; only the averaged trajectory
+  // merges sub-pixel steps.
+  if (smoothing_ > 0.0 && std::isfinite(logicalDisplayUnitsPerPageUnit) &&
+      logicalDisplayUnitsPerPageUnit > 0.0) {
+    positionEpsilon_ = std::max(
+        kPositionEpsilon, kMinStepDisplayUnits / logicalDisplayUnitsPerPageUnit);
+  }
   realInputs_.reserve(256);
   modeledInputs_.reserve(256);
   inputScratch_.reserve(256);
@@ -150,8 +158,9 @@ CurrentInkInputModeler::ModeledSample CurrentInkInputModeler::interpolate(
   return result;
 }
 
-bool CurrentInkInputModeler::withinEpsilon(Vec2 first, Vec2 second) noexcept {
-  return distance(first, second) <= kPositionEpsilon;
+bool CurrentInkInputModeler::withinEpsilon(Vec2 first,
+                                           Vec2 second) const noexcept {
+  return distance(first, second) <= positionEpsilon_;
 }
 
 CurrentInkInputModeler::ModeledSample CurrentInkInputModeler::modelAt(
@@ -257,16 +266,24 @@ CurrentInkInputModeler::ModeledSample CurrentInkInputModeler::modelAt(
 }
 
 void CurrentInkInputModeler::appendModeledSample(
-    std::vector<ModeledSample>& samples, ModeledSample sample,
-    bool forceEndpoint) const {
+    std::vector<ModeledSample>& samples, const CenterlineState* anchor,
+    ModeledSample sample, bool forceEndpoint) const {
   if (!samples.empty() && sample.time == samples.back().time) {
     if (forceEndpoint) samples.back() = sample;
     return;
   }
-  if (!samples.empty() && withinEpsilon(samples.back().position, sample.position)) {
-    if (!forceEndpoint ||
-        (samples.back().position.x == sample.position.x &&
-         samples.back().position.y == sample.position.y)) {
+  // The immutable stable prefix ends at the anchor, so the first rebuilt
+  // sample merges against it exactly as an uninterrupted rebuild would.
+  const Vec2* previous = !samples.empty() ? &samples.back().position
+      : anchor != nullptr ? &anchor->position : nullptr;
+  if (previous != nullptr && withinEpsilon(*previous, sample.position)) {
+    if (!forceEndpoint) return;
+    if (previous->x == sample.position.x && previous->y == sample.position.y) {
+      // The latest contact repeats the last state later: the pen rested
+      // there, so the trajectory ends at the contact's time. A lone resting
+      // sample stays where it is.
+      if (samples.size() > 1 || (!samples.empty() && anchor != nullptr))
+        samples.back() = sample;
       return;
     }
   }
@@ -276,6 +293,7 @@ void CurrentInkInputModeler::appendModeledSample(
 
 void CurrentInkInputModeler::modelRealInputs(
     std::span<const CurrentInkRawInput> sourceInputs,
+    const CenterlineState* anchor,
     std::vector<ModeledSample>& samples) const {
   samples.clear();
   if (sourceInputs.empty()) return;
@@ -291,6 +309,8 @@ void CurrentInkInputModeler::modelRealInputs(
   reserveScratch(samples, inputScratch_.size());
   std::size_t startIndex = 0;
   std::size_t endIndex = 0;
+  const double stableTime = anchor != nullptr
+      ? anchor->time : -std::numeric_limits<double>::infinity();
   double previousTime = -std::numeric_limits<double>::infinity();
   for (std::size_t index = 0; index < inputScratch_.size(); ++index) {
     const auto& raw = inputScratch_[index];
@@ -305,14 +325,17 @@ void CurrentInkInputModeler::modelRealInputs(
       if (divisions > 1) {
         const double period = delta / static_cast<double>(divisions);
         for (std::size_t part = 1; part < divisions; ++part) {
-          auto sample = modelAt(inputScratch_, previousTime + period * part,
-                                startIndex, endIndex);
+          const double time = previousTime + period * part;
+          if (time <= stableTime) continue;
+          auto sample = modelAt(inputScratch_, time, startIndex, endIndex);
           sample.rawSourceIndex = raw.rawSourceIndex;
-          appendModeledSample(samples, sample, false);
-          samples.back().rawSourceIndex = raw.rawSourceIndex;
+          appendModeledSample(samples, anchor, sample, false);
+          if (!samples.empty()) samples.back().rawSourceIndex = raw.rawSourceIndex;
         }
       }
     }
+    previousTime = raw.elapsedTime;
+    if (raw.elapsedTime <= stableTime) continue;
     const bool endpoint = index + 1 == inputScratch_.size();
     ModeledSample sample = endpoint
         ? ModeledSample{.position = raw.position,
@@ -323,13 +346,13 @@ void CurrentInkInputModeler::modelRealInputs(
                         .rawSourceIndex = raw.rawSourceIndex}
         : modelAt(inputScratch_, raw.elapsedTime, startIndex, endIndex);
     sample.rawSourceIndex = raw.rawSourceIndex;
-    appendModeledSample(samples, sample, endpoint);
-    previousTime = raw.elapsedTime;
+    appendModeledSample(samples, anchor, sample, endpoint);
   }
 }
 
 void CurrentInkInputModeler::appendPredictedInputs(
     std::span<const CurrentInkRawInput> predictedInputs,
+    const CenterlineState* anchor,
     std::vector<ModeledSample>& samples) const {
   if (predictedInputs.empty() || realInputs_.empty()) return;
   predictionInputScratch_.clear();
@@ -359,14 +382,14 @@ void CurrentInkInputModeler::appendPredictedInputs(
                               previousTime + period * part,
                               startIndex, endIndex);
         sample.rawSourceIndex = raw.rawSourceIndex;
-        appendModeledSample(samples, sample, false);
-        samples.back().rawSourceIndex = raw.rawSourceIndex;
+        appendModeledSample(samples, anchor, sample, false);
+        if (!samples.empty()) samples.back().rawSourceIndex = raw.rawSourceIndex;
       }
     }
     auto sample = modelAt(predictionInputScratch_, raw.elapsedTime,
                           startIndex, endIndex);
     sample.rawSourceIndex = raw.rawSourceIndex;
-    appendModeledSample(samples, sample, false);
+    appendModeledSample(samples, anchor, sample, false);
     previousTime = raw.elapsedTime;
   }
 }
@@ -440,15 +463,32 @@ void CurrentInkInputModeler::computeDerivative(
   }
 }
 
+bool CurrentInkInputModeler::stationaryShortGapTerminal() const noexcept {
+  if (realInputs_.size() < 2) return false;
+  const CurrentInkRawInput& last = realInputs_.back();
+  const CurrentInkRawInput& previous = realInputs_[realInputs_.size() - 2];
+  return last.position.x == previous.position.x &&
+      last.position.y == previous.position.y &&
+      last.elapsedTime - previous.elapsedTime <= kMaxStationaryUpGapSeconds;
+}
+
 void CurrentInkInputModeler::rebuild(
     std::span<const CurrentInkRawInput> predictedInputs, bool finish) {
   ++rebuildCount_;
   const std::size_t oldStableCount = state_.stableInputCount;
   const Vec2 previousLastRealMovingVelocity = lastRealMovingVelocity_;
+  // A lift reported at the last move's position a few milliseconds later is
+  // not a stop. Averaging it into the window would halve the final speeds,
+  // so the trajectory ends at that move, which is already the exact endpoint.
+  // A longer gap is a held pen and is modeled as one.
+  const std::size_t modeledRawEnd =
+      realInputs_.size() - (finish && stationaryShortGapTerminal() ? 1 : 0);
   std::size_t rawStart = 0;
   double stableTime = -std::numeric_limits<double>::infinity();
+  const CenterlineState* anchor = nullptr;
   if (oldStableCount > 0 && oldStableCount <= modeledInputs_.size()) {
-    stableTime = modeledInputs_[oldStableCount - 1].state.time;
+    anchor = &modeledInputs_[oldStableCount - 1].state;
+    stableTime = anchor->time;
     const double contextStart = stableTime - halfWindowSeconds_;
     const auto context = std::lower_bound(
         realInputs_.begin(), realInputs_.end(), contextStart,
@@ -458,17 +498,22 @@ void CurrentInkInputModeler::rebuild(
     rawStart = static_cast<std::size_t>(context - realInputs_.begin());
     if (rawStart > 0) --rawStart;
   }
+  if (modeledRawEnd > 0) rawStart = std::min(rawStart, modeledRawEnd - 1);
   modeledSampleScratch_.clear();
-  modelRealInputs(
-      std::span<const CurrentInkRawInput>(realInputs_).subspan(rawStart),
-      modeledSampleScratch_);
+  modelRealInputs(std::span<const CurrentInkRawInput>(realInputs_)
+                      .subspan(rawStart, modeledRawEnd - rawStart),
+                  anchor, modeledSampleScratch_);
   const std::size_t realSampleCount = modeledSampleScratch_.size();
-  appendPredictedInputs(predictedInputs, modeledSampleScratch_);
+  appendPredictedInputs(predictedInputs, anchor, modeledSampleScratch_);
 
+  // Source occurrences continue from the stable prefix; the scratch holds
+  // only samples after it.
+  std::size_t previousRawSourceIndex = anchor != nullptr
+      ? anchor->rawSourceIndex : std::numeric_limits<std::size_t>::max();
+  std::size_t sourceOccurrence = anchor != nullptr
+      ? anchor->modeledSourceIndex % kModeledSourceStride : 0;
   modeledInputs_.resize(std::min(oldStableCount, modeledInputs_.size()));
   modeledInputs_.reserve(modeledInputs_.size() + modeledSampleScratch_.size());
-  std::size_t previousRawSourceIndex = std::numeric_limits<std::size_t>::max();
-  std::size_t sourceOccurrence = 0;
   for (std::size_t index = 0; index < modeledSampleScratch_.size(); ++index) {
     const ModeledSample& sample = modeledSampleScratch_[index];
     if (sample.rawSourceIndex == previousRawSourceIndex) {
@@ -524,18 +569,6 @@ void CurrentInkInputModeler::rebuild(
       lastRealMovingVelocity_ = velocity;
     }
   }
-  const bool stationaryTerminal = realInputs_.size() > 1 &&
-      realInputs_.back().position.x ==
-          realInputs_[realInputs_.size() - 2].position.x &&
-      realInputs_.back().position.y ==
-          realInputs_[realInputs_.size() - 2].position.y;
-  if (finish && stationaryTerminal && state_.realInputCount > 1) {
-    const std::size_t terminalIndex = state_.realInputCount - 1;
-    modeledInputs_[terminalIndex].state.velocity =
-        previousLastRealMovingVelocity;
-    lastRealMovingVelocity_ = previousLastRealMovingVelocity;
-  }
-
 }
 
 }  // namespace margelo::nitro::inksignpdf::detail

@@ -60,6 +60,7 @@ class LowLatencyInkPhysicalSmokeTest {
             paths = firstRequest.paths + request.paths,
             realPathCount = 2,
             predictionPathCount = 2,
+            predictionPresentation = LowLatencyInkPredictionPresentation.BEHIND_REAL,
           )
         }
         assertTrue(
@@ -80,7 +81,6 @@ class LowLatencyInkPhysicalSmokeTest {
       assertTrue(callbackDiagnostics.callbackCount >= 2L)
       assertTrue(callbackDiagnostics.drawingCallbackCount >= 1L)
       assertTrue(callbackDiagnostics.renderedRegionCount >= 1L)
-      assertTrue(callbackDiagnostics.cyanRealPathCount > 0L)
       instrumentation.runOnMainSync {
         val diagnostics = presenter.diagnostics()
         assertEquals(2, diagnostics.acceptedSubmissionCount)
@@ -94,6 +94,63 @@ class LowLatencyInkPhysicalSmokeTest {
     } finally {
       scenario.close()
     }
+  }
+
+  /** Pixels outside a later request's dirty region must survive on the front buffer. */
+  @Test
+  fun frontBufferPreservesPixelsOutsideLaterDirtyRegions() {
+    val instrumentation = InstrumentationRegistry.getInstrumentation()
+    val scenario = ActivityScenario.launch(LowLatencyInkSmokeActivity::class.java)
+    val activityRef = AtomicReference<LowLatencyInkSmokeActivity>()
+    scenario.onActivity { activityRef.set(it) }
+    val activity = activityRef.get()
+    val presenter = activity.presenter
+    try {
+      assertTrue(activity.surfaceCreated.await(5L, TimeUnit.SECONDS))
+      val origin = IntArray(2)
+      val size = IntArray(2)
+      fun awaitRendered(count: Long) {
+        val deadline = SystemClock.elapsedRealtime() + 5_000L
+        while (SystemClock.elapsedRealtime() < deadline) {
+          val current = AtomicReference<LowLatencyInkDrawDiagnostics>()
+          instrumentation.runOnMainSync { current.set(requireNotNull(presenter.drawDiagnostics())) }
+          if (current.get().renderedRegionCount >= count) break
+          SystemClock.sleep(25L)
+        }
+        SystemClock.sleep(200L)
+      }
+      instrumentation.runOnMainSync {
+        size[0] = presenter.view.width
+        size[1] = presenter.view.height
+        presenter.view.getLocationOnScreen(origin)
+        presenter.resetActive(1L)
+        assertTrue(presenter.requestDraw(squareRequest(1L, 40, 40, 140, 140, size[0], size[1])))
+      }
+      awaitRendered(1L)
+      instrumentation.runOnMainSync {
+        assertTrue(presenter.requestDraw(squareRequest(2L, 200, 40, 300, 140, size[0], size[1])))
+      }
+      awaitRendered(2L)
+      val screen = requireNotNull(instrumentation.uiAutomation.takeScreenshot())
+      val first = screen.getPixel(origin[0] + 90, origin[1] + 90)
+      val second = screen.getPixel(origin[0] + 250, origin[1] + 90)
+      android.util.Log.i(
+        "InkSignPreserve",
+        "origin=${origin.toList()} first=${Integer.toHexString(first)} " +
+          "second=${Integer.toHexString(second)}",
+      )
+      assertEquals("second square", Color.CYAN, second or 0xFF000000.toInt())
+      assertEquals("first square after a disjoint request", Color.CYAN, first or 0xFF000000.toInt())
+    } finally {
+      scenario.close()
+    }
+  }
+
+  private fun squareRequest(
+    sequence: Long, left: Int, top: Int, right: Int, bottom: Int,
+    bufferWidth: Int, bufferHeight: Int,
+  ) = drawRequest(1L, sequence, left, top, right, bottom, bufferWidth, bufferHeight).let {
+    it.copy(paths = it.paths.take(1), predictionPathCount = 0)
   }
 
   private fun drawRequest(

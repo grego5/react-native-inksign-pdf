@@ -1,10 +1,10 @@
 package com.margelo.nitro.inksignpdf
 
-import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RenderNode
 import android.os.Handler
 import android.os.Looper
@@ -13,7 +13,7 @@ import androidx.graphics.surface.SurfaceControlCompat
 import java.util.ArrayDeque
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
-import kotlin.math.max
+import kotlin.math.roundToInt
 
 private sealed interface LowLatencyInkMultiBufferCompletion {
   data class Final(val token: LowLatencyInkRenderToken?, val drawn: Boolean) :
@@ -35,8 +35,8 @@ private class LowLatencyInkMultiBufferCompletionQueue {
 }
 
 /**
- * Worker-side modified-region callback. Every RenderNode and Path created here is worker-owned;
- * only immutable request data crosses the AndroidX callback boundary.
+ * Worker-side modified-region callback. The offscreen RenderNode, scratch Path, and matrix values
+ * are worker-owned; only immutable request data crosses the AndroidX callback boundary.
  */
 internal class LowLatencyInkDrawCallback(
   private val currentGeneration: AtomicLong,
@@ -53,25 +53,24 @@ internal class LowLatencyInkDrawCallback(
     style = Paint.Style.FILL
     isDither = true
   }
+  private val predictionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    style = Paint.Style.FILL
+    isDither = true
+    blendMode = android.graphics.BlendMode.DST_OVER
+  }
   private val replacementPaint = Paint().apply { blendMode = android.graphics.BlendMode.SRC }
   private val pageMatrix = Matrix()
+  private val pageMatrixValues = FloatArray(9).apply { this[8] = 1f }
+  private val scratchPath = Path()
   private var offscreenFrameBuffer: RenderNode? = null
   private var offscreenWidth = 0
   private var offscreenHeight = 0
-  private var stableBitmap: Bitmap? = null
   private var workerStateGeneration = Long.MIN_VALUE
-  private var stableGeneration = Long.MIN_VALUE
-  private var stableBakedBoundary = 0L
-  private val pathCache = HashMap<String, CachedPath>()
   private var resetCount = 0L
   private var staleRequestCount = 0L
-  private var copiedPathCount = 0L
-  private var pathRecordingCount = 0L
   private var callbackCount = 0L
   private var drawingCallbackCount = 0L
   private var staleCallbackCount = 0L
-  private var cyanRealPathCount = 0L
-  private var magentaPredictionPathCount = 0L
   private var renderedRegionCount = 0L
   private var submitToCallbackStartDurationNanos = 0L
   private var offscreenRecordingDurationNanos = 0L
@@ -81,18 +80,37 @@ internal class LowLatencyInkDrawCallback(
   private val completions = LowLatencyInkCompletionQueue()
   private val multiBufferCompletions = LowLatencyInkMultiBufferCompletionQueue()
 
-  private data class CachedPath(
-    val data: InkPathData,
-    val color: Int,
-    val node: RenderNode,
-  )
-
+  // Matrix rows are [scaleX, skewX, transX, skewY, scaleY, transY]; PageTransform
+  // maps x' = a·x + c·y + tx and y' = b·x + d·y + ty.
   private fun setPageMatrix(transform: PageTransform) {
-    pageMatrix.setValues(floatArrayOf(
-      transform.a.toFloat(), transform.b.toFloat(), transform.tx.toFloat(),
-      transform.c.toFloat(), transform.d.toFloat(), transform.ty.toFloat(),
-      0f, 0f, 1f,
-    ))
+    pageMatrixValues[0] = transform.a.toFloat()
+    pageMatrixValues[1] = transform.c.toFloat()
+    pageMatrixValues[2] = transform.tx.toFloat()
+    pageMatrixValues[3] = transform.b.toFloat()
+    pageMatrixValues[4] = transform.d.toFloat()
+    pageMatrixValues[5] = transform.ty.toFloat()
+    pageMatrix.setValues(pageMatrixValues)
+  }
+
+  private fun withPredictionAlpha(color: Int): Int {
+    val alpha = ((color ushr 24) * PREDICTION_ALPHA_FACTOR).roundToInt().coerceIn(0, 255)
+    return (alpha shl 24) or (color and 0x00FFFFFF)
+  }
+
+  private fun drawRequestPaths(canvas: Canvas, request: LowLatencyInkDrawRequest) {
+    val compositePredictionBehindReal =
+      request.predictionPresentation == LowLatencyInkPredictionPresentation.BEHIND_REAL
+    for (drawPath in request.paths) {
+      if (compositePredictionBehindReal && drawPath.role == LowLatencyInkPathRole.PREDICTION) {
+        predictionPaint.color = withPredictionAlpha(drawPath.color)
+        drawPath.data.fillPath(scratchPath)
+        canvas.drawPath(scratchPath, predictionPaint)
+      } else {
+        sourcePaint.color = drawPath.color
+        drawPath.data.fillPath(scratchPath)
+        canvas.drawPath(scratchPath, sourcePaint)
+      }
+    }
   }
 
   fun installFinalSnapshot(token: LowLatencyInkRenderToken) {
@@ -148,15 +166,7 @@ internal class LowLatencyInkDrawCallback(
       drawingCallbackCount += 1L
       InkPerfetto.instantMarker("InkSign/front-buffer callback drawing")
       InkPerfetto.counter("InkSign front-buffer callback drawing", drawingCallbackCount)
-      cyanRealPathCount += request.paths.count {
-        it.role == LowLatencyInkPathRole.REAL && it.color == Color.CYAN
-      }
-      magentaPredictionPathCount += request.paths.count {
-        it.role == LowLatencyInkPathRole.PREDICTION && it.color == Color.MAGENTA
-      }
       require(request.bufferWidth == bufferWidth && request.bufferHeight == bufferHeight)
-      ensureStableBitmap(bufferWidth, bufferHeight, request.generation)
-      bakeStablePaths(request)
       ensureOffscreenFrameBuffer(bufferWidth, bufferHeight)
 
       val offscreen = checkNotNull(offscreenFrameBuffer)
@@ -171,14 +181,9 @@ internal class LowLatencyInkDrawCallback(
           request.dirtyRegion.bottom.toFloat(),
         )
         offscreenCanvas.drawColor(Color.TRANSPARENT, android.graphics.BlendMode.CLEAR)
-        offscreenCanvas.drawBitmap(checkNotNull(stableBitmap), 0f, 0f, null)
         setPageMatrix(request.pageToView)
         offscreenCanvas.concat(pageMatrix)
-        for (drawPath in request.paths) {
-          if (drawPath.stable) continue
-          val cached = cachedPath(drawPath)
-          offscreenCanvas.drawRenderNode(cached.node)
-        }
+        drawRequestPaths(offscreenCanvas, request)
         offscreenCanvas.restore()
       } finally {
         offscreen.endRecording()
@@ -200,16 +205,11 @@ internal class LowLatencyInkDrawCallback(
         canvas.drawRenderNode(offscreen)
       } else {
         // Instrumented bitmap tests use a software Canvas. AndroidX supplies a hardware Canvas in
-        // production, but replay the same retained sources here so the replacement contract remains
+        // production, but replay the same request paths here so the replacement contract remains
         // testable without asking software rendering to execute a RenderNode display list.
         canvas.drawColor(Color.TRANSPARENT, android.graphics.BlendMode.CLEAR)
-        canvas.drawBitmap(checkNotNull(stableBitmap), 0f, 0f, null)
         canvas.concat(pageMatrix)
-        for (drawPath in request.paths) {
-          if (drawPath.stable) continue
-          sourcePaint.color = drawPath.color
-          canvas.drawPath(drawPath.data.toPath(), sourcePaint)
-        }
+        drawRequestPaths(canvas, request)
       }
       canvas.restore()
       replacementDurationNanos +=
@@ -230,7 +230,6 @@ internal class LowLatencyInkDrawCallback(
       completion = LowLatencyInkPresentationAcknowledgement(
         generation = request.generation,
         sequence = request.sequence,
-        stableBoundary = request.stableBoundary,
       )
     } finally {
       requestParam?.let { payloads.complete(param) }
@@ -253,62 +252,7 @@ internal class LowLatencyInkDrawCallback(
 
   private fun completeFrontBufferedLayer() {
     val acknowledgement = completions.removeFirst() ?: return
-    pruneStablePathCache(acknowledgement.stableBoundary)
     mainHandler.post { acknowledgeOnUi(acknowledgement) }
-  }
-
-  private fun ensureStableBitmap(width: Int, height: Int, generation: Long) {
-    val current = stableBitmap
-    if (current != null && current.width == width && current.height == height &&
-      stableGeneration == generation
-    ) return
-    current?.recycle()
-    stableBitmap = Bitmap.createBitmap(max(1, width), max(1, height), Bitmap.Config.ARGB_8888)
-    stableGeneration = generation
-    stableBakedBoundary = 0L
-    clearPathCache()
-  }
-
-  private fun bakeStablePaths(request: LowLatencyInkDrawRequest) {
-    var canvas: Canvas? = null
-    var newestStableBoundary = stableBakedBoundary
-    for (drawPath in request.paths) {
-      if (!drawPath.stable) continue
-      if (drawPath.stableContourStart < 0L) {
-        if (stableBakedBoundary != 0L) continue
-      } else if (drawPath.stableContourStart < stableBakedBoundary) {
-        continue
-      }
-      if (canvas == null) {
-        val createdCanvas = Canvas(checkNotNull(stableBitmap))
-        setPageMatrix(request.pageToView)
-        createdCanvas.concat(pageMatrix)
-        canvas = createdCanvas
-      }
-      val drawingCanvas = checkNotNull(canvas)
-      sourcePaint.color = drawPath.color
-      drawingCanvas.drawPath(drawPath.data.toPath(), sourcePaint)
-      newestStableBoundary = maxOf(newestStableBoundary, drawPath.stableContourEnd)
-    }
-    if (canvas != null) stableBakedBoundary = newestStableBoundary
-  }
-
-  private fun pruneStablePathCache(stableBoundary: Long) {
-    val iterator = pathCache.entries.iterator()
-    while (iterator.hasNext()) {
-      val entry = iterator.next()
-      val key = entry.key
-      val remove = when {
-        key.startsWith("stable-real/") -> true
-        key.startsWith("real/") -> key.substringAfter("real/").toLongOrNull()
-          ?.let { it < stableBoundary } == true
-        else -> false
-      }
-      if (remove) {
-        entry.value.node.discardDisplayList()
-        iterator.remove()
-      }
-    }
   }
 
   override fun onDrawMultiBufferedLayer(
@@ -331,7 +275,8 @@ internal class LowLatencyInkDrawCallback(
         canvas.concat(pageMatrix)
         snapshot.paths.forEach { path ->
           sourcePaint.color = path.color
-          canvas.drawPath(path.toPath(), sourcePaint)
+          path.fillPath(scratchPath)
+          canvas.drawPath(scratchPath, sourcePaint)
         }
         finalSnapshotDrawCount += 1L
         drawn = true
@@ -383,63 +328,27 @@ internal class LowLatencyInkDrawCallback(
     diagnosticsSnapshot.set(LowLatencyInkDrawDiagnostics(
       resetCount = resetCount,
       staleRequestCount = staleRequestCount,
-      copiedPathCount = copiedPathCount,
-      pathRecordingCount = pathRecordingCount,
       callbackCount = callbackCount,
       drawingCallbackCount = drawingCallbackCount,
       staleCallbackCount = staleCallbackCount,
-      cyanRealPathCount = cyanRealPathCount,
-      magentaPredictionPathCount = magentaPredictionPathCount,
       renderedRegionCount = renderedRegionCount,
       submitToCallbackStartDurationNanos = submitToCallbackStartDurationNanos,
       offscreenRecordingDurationNanos = offscreenRecordingDurationNanos,
       replacementDurationNanos = replacementDurationNanos,
       finalMultiBufferSnapshotDrawCount = finalSnapshotDrawCount,
-      workerStableBitmapPresent = stableBitmap != null,
-      workerPathCacheCount = pathCache.size,
       workerOffscreenPresent = offscreenFrameBuffer != null,
     ))
   }
 
   private fun clearWorkerState() {
-    stableBitmap?.recycle()
-    stableBitmap = null
     workerStateGeneration = Long.MIN_VALUE
-    stableGeneration = Long.MIN_VALUE
-    stableBakedBoundary = 0L
-    clearPathCache()
+    scratchPath.rewind()
     offscreenFrameBuffer?.discardDisplayList()
     offscreenFrameBuffer = null
     offscreenWidth = 0
     offscreenHeight = 0
     committedFinalToken = null
     publishDiagnostics()
-  }
-
-  private fun clearPathCache() {
-    pathCache.values.forEach { it.node.discardDisplayList() }
-    pathCache.clear()
-  }
-
-  private fun cachedPath(
-    drawPath: LowLatencyInkDrawPath,
-  ): CachedPath {
-    val existing = pathCache[drawPath.key]
-    if (existing != null &&
-      existing.data == drawPath.data &&
-      existing.color == drawPath.color
-    ) return existing
-    val node = RenderNode("InkSign/front-buffer-${drawPath.key}").apply {
-      setClipToBounds(false)
-    }
-    sourcePaint.color = drawPath.color
-    drawPath.data.recordInto(node, sourcePaint)
-    existing?.node?.discardDisplayList()
-    val cached = CachedPath(drawPath.data, drawPath.color, node)
-    pathCache[drawPath.key] = cached
-    copiedPathCount += 1L
-    pathRecordingCount += 1L
-    return cached
   }
 
   private fun ensureOffscreenFrameBuffer(width: Int, height: Int) {
@@ -452,5 +361,9 @@ internal class LowLatencyInkDrawCallback(
     }
     offscreenWidth = width
     offscreenHeight = height
+  }
+
+  companion object {
+    internal const val PREDICTION_ALPHA_FACTOR = 0.45f
   }
 }

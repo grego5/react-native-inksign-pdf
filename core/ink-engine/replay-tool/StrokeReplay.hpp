@@ -1,7 +1,7 @@
 #pragma once
 
 #include "InkEngine.hpp"
-#include "circular/StartupEnvelope.hpp"
+#include "ink-engine/replay-tool/circular/StartupEnvelope.hpp"
 #include "ink-engine/replay-tool/ContinuityDiagnostics.hpp"
 
 #include <filesystem>

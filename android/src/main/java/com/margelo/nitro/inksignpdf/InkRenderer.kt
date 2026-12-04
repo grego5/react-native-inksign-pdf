@@ -238,7 +238,7 @@ internal class InkRenderer {
     }
 
     private fun appendCompletedPath(data: InkPathData) {
-        val segmentCount = data.commands.count { it.type == InkPathCommand.CUBIC }
+        val segmentCount = data.cubicSegmentCount
         var active = activeCompletedBatch ?: startCompletedBatch(data.color)
         if (!active.isEmpty &&
             (active.color != data.color || active.sourceSegmentCount + segmentCount > COMPLETED_BATCH_SEGMENT_LIMIT)
@@ -246,7 +246,7 @@ internal class InkRenderer {
             sealActiveCompletedBatch()
             active = startCompletedBatch(data.color)
         }
-        active.appendPath(data.toPath(), segmentCount, data.commands.size)
+        active.appendPath(data.toPath(), segmentCount, data.commandCount)
         if (active.sourceSegmentCount >= COMPLETED_BATCH_SEGMENT_LIMIT) {
             sealActiveCompletedBatch()
         }
@@ -261,8 +261,8 @@ internal class InkRenderer {
                 batch.reopen()
                 activeCompletedBatch = batch
             }
-            val segmentCount = data.commands.count { it.type == InkPathCommand.CUBIC }
-            check(batch.removeLastPath(segmentCount, data.commands.size)) {
+            val segmentCount = data.cubicSegmentCount
+            check(batch.removeLastPath(segmentCount, data.commandCount)) {
                 "Completed ink history and display batches diverged"
             }
             if (batch.isEmpty) {

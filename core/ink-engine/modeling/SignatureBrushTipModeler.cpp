@@ -8,8 +8,6 @@ namespace margelo::nitro::inksignpdf::detail {
 namespace {
 using UpstreamBrushTipState = ink::strokes_internal::BrushTipState;
 
-UpstreamBrushTipState makeUpstreamState(const StyledTipState& state);
-
 double crossMagnitude(Vec2 first, Vec2 second) {
   return std::abs(first.x * second.y - first.y * second.x);
 }
@@ -49,79 +47,98 @@ void ensureScratchCapacity(std::vector<T>& scratch, std::size_t required,
   if (stats != nullptr) ++stats->scratchBufferGrowth;
 }
 
-void styleStateSuffix(
-    std::span<const ModeledPoint> points, std::size_t sourceIndexStart,
-    const detail::SignatureStrokeStyle::Snapshot& style,
-    std::vector<StyledTipState>& result, InkStrokeWorkStats* stats) {
-  result.clear();
-  if (points.empty()) return;
-  ensureScratchCapacity(result, points.size(), stats);
-  double totalArcLength = points.back().runningLength;
-  // The common long-stroke case already has the complete length in the
-  // monotonic modeled state. For a short stroke, retain the old reverse-sum
-  // value because effectiveDistance is clamped to total arclength and the
-  // whole stroke is mutable anyway.
-  if (sourceIndexStart == 0 && totalArcLength < style.taper.distance) {
-    totalArcLength = 0.0;
-    for (std::size_t index = points.size(); index-- > 1;)
-      totalArcLength += points[index].distance;
+constexpr double kMinimumFinalExpansionFraction = 0.02;
+
+// The taper starts where the final widening run begins: the last width
+// trough within the maximum backtrack. Without one, only the speed-scaled
+// distance applies. The result never exceeds the stroke length.
+double troughAnchoredTaperDistance(
+    const std::vector<ModeledPoint>& points,
+    const detail::SignatureStrokeStyle& style,
+    const detail::SignatureStrokeStyle::Taper& taper,
+    InkStrokeWorkStats& stats) {
+  if (points.empty() || !taper.active()) return 0.0;
+  ++stats.boundarySearches;
+  const double total = points.back().runningLength;
+  const double maximumBacktrack = style.maximumTaperDistance();
+  double troughDistance = maximumBacktrack;
+  std::size_t index = points.size() - 1;
+  while (index > 0 && points[index - 1].radius < points[index].radius &&
+         total - points[index - 1].runningLength <= maximumBacktrack) {
+    --index;
   }
-  const double effectiveDistance =
-      std::min(style.taper.distance, totalArcLength);
-  result.resize(points.size());
-  double remaining = 0.0;
-  for (std::size_t reverse = points.size(); reverse-- > 0;) {
-    const std::size_t index = reverse;
-    const auto& point = points[index];
-    const double radius = style.taper.active()
-        ? detail::SignatureStrokeStyle::terminalRadiusAt(
-              point.radius, remaining, effectiveDistance,
-              style.taper.strength, style.minimumTerminalRadius)
-        : point.radius;
-    result[index] = {point.point, radius, sourceIndexStart + index};
-    if (index > 0) remaining += point.distance;
+  // The walk stops at a trough, at the stroke start, or at the window edge
+  // while still widening; only the last has no trough in the window. A run
+  // that barely widens (sample noise at the lift) is not an expansion.
+  const bool troughInWindow =
+      index == 0 || points[index - 1].radius >= points[index].radius;
+  const bool expands = points.back().radius - points[index].radius >=
+      points[index].radius * kMinimumFinalExpansionFraction;
+  if (troughInWindow && expands)
+    troughDistance = total - points[index].runningLength;
+  return std::min({troughDistance, taper.distance, total});
+}
+
+// Terminal asymmetry calibration. Turns nearer the lift weigh more; tangents
+// are measured over at least this much travel so sub-pixel sample noise does
+// not register as turning.
+constexpr double kMinimumTangentSpanDisplayUnits = 1.0;
+
+// Distance-weighted signed turn angle (radians) into the lift. Positive for
+// turns with positive cross(t_prev, t_next). Chords shorter than `minimumSpan`
+// are merged with the segments before them.
+double weightedTerminalTurn(const std::vector<ModeledPoint>& points,
+                            double window, double minimumSpan) {
+  if (points.size() < 3 || !(window > 0.0)) return 0.0;
+  const double total = points.back().runningLength;
+  Vec2 chord{};
+  Vec2 later{};
+  bool hasLater = false;
+  std::size_t chordEnd = points.size() - 1;
+  double turn = 0.0;
+  for (std::size_t index = points.size() - 1; index > 0; --index) {
+    if (total - points[index - 1].runningLength > window) break;
+    chord.x += points[index].tangent.x;
+    chord.y += points[index].tangent.y;
+    if (detail::length(chord) < minimumSpan) continue;
+    if (hasLater) {
+      const double cross = chord.x * later.y - chord.y * later.x;
+      const double dot = chord.x * later.x + chord.y * later.y;
+      const double remaining = total - points[chordEnd].runningLength;
+      turn += std::exp(-remaining / window) * std::atan2(cross, dot);
+    }
+    later = chord;
+    hasLater = true;
+    chord = {};
+    chordEnd = index - 1;
   }
-  if (stats != nullptr) stats->styleStatesProcessed += points.size();
+  return turn;
 }
 
-UpstreamBrushTipState makeUpstreamState(const StyledTipState& state) {
-  const float diameter = static_cast<float>(2.0 * state.radius);
-  return {
-      .position = {.x = static_cast<float>(state.center.x),
-                   .y = static_cast<float>(state.center.y)},
-      .width = diameter,
-      .height = diameter,
-      .corner_rounding = 1.0f,
-      .rotation = {},
-      .slant = {},
-      .pinch = 0.0f,
-  };
+// Inner-side shift of the spear's tapered tips, from the turning momentum of
+// the real stroke into its end. Zero without an active taper.
+double spearBias(const detail::SignatureStrokeStyle& style,
+                 const detail::SignatureStrokeStyle::Taper& taper,
+                 const std::vector<ModeledPoint>& realPoints,
+                 double minimumSpan) {
+  if (!taper.active()) return 0.0;
+  return detail::SignatureStrokeStyle::terminalLateralBias(
+      weightedTerminalTurn(realPoints, style.turnLookbackDistance(),
+                           minimumSpan),
+      taper.strength);
 }
 
-void materializeUpstreamStates(
-    std::span<const StyledTipState> styledStates,
-    std::vector<UpstreamBrushTipState>& result) {
-  result.resize(styledStates.size());
-  for (std::size_t index = 0; index < styledStates.size(); ++index)
-    result[index] = makeUpstreamState(styledStates[index]);
-}
-
-std::size_t taperSafeFixedCount(const std::vector<ModeledPoint>& points,
-                                std::size_t stablePrefix,
-                                double maximumDistance,
-                                InkStrokeWorkStats* stats) {
-  const std::size_t immutableCount = std::min(stablePrefix, points.size());
-  if (immutableCount == 0) return 0;
-  if (stats != nullptr) ++stats->boundarySearches;
-  const double boundary = points[immutableCount - 1].runningLength -
-      maximumDistance;
-  const auto firstMutable = std::lower_bound(
-      points.begin(), points.begin() + static_cast<std::ptrdiff_t>(immutableCount),
-      boundary,
-      [](const ModeledPoint& point, double value) {
-        return point.runningLength < value;
-      });
-  return static_cast<std::size_t>(firstMutable - points.begin());
+// Live spear over the volatile tail: the distance never reaches the last
+// fixed tip (`fixedEndLength` is its running length), so fixed tips keep
+// their ordinary radius and the profile's zero entry slope joins them.
+detail::SignatureStrokeStyle::Taper volatileSpear(
+    const detail::SignatureStrokeStyle& style, double speed,
+    double fixedEndLength, double endLength) {
+  const auto styleTaper = style.taperForSpeed(
+      std::isfinite(speed) && speed > 0.0 ? speed : 0.0);
+  return {.distance = std::min(styleTaper.distance,
+                               std::max(0.0, endLength - fixedEndLength)),
+          .strength = styleTaper.strength};
 }
 
 }  // namespace
@@ -129,8 +146,8 @@ std::size_t taperSafeFixedCount(const std::vector<ModeledPoint>& points,
 SignatureBrushTipModeler::SignatureBrushTipModeler(const InkStrokeConfig& config)
     : style_(config.minWidth * 0.5, config.maxWidth * 0.5,
              config.logicalDisplayUnitsPerPageUnit),
-      velocityWidth_(style_), widthInitialSnapshot_(velocityWidth_.snapshot()),
-      widthCheckpoint_{.index = 0, .snapshot = widthInitialSnapshot_} {
+      velocityWidth_(style_),
+      widthCheckpoint_{.index = 0, .snapshot = velocityWidth_.snapshot()} {
   styledStateScratch_.reserve(256);
   upstreamStateScratch_.reserve(256);
   modeledPoints_.reserve(256);
@@ -139,10 +156,8 @@ SignatureBrushTipModeler::SignatureBrushTipModeler(const InkStrokeConfig& config
 
 void SignatureBrushTipModeler::reset() {
   velocityWidth_.cancel();
-  widthInitialSnapshot_ = velocityWidth_.snapshot();
-  widthCheckpoint_ = {.index = 0, .snapshot = widthInitialSnapshot_};
+  widthCheckpoint_ = {.index = 0, .snapshot = velocityWidth_.snapshot()};
   submittedFixedCount_ = 0;
-  lastMovingRealSpeed_ = 0.0;
   modeledPoints_.clear();
   styledStateScratch_.clear();
   upstreamStateScratch_.clear();
@@ -167,10 +182,9 @@ SignatureBrushTipUpdate SignatureBrushTipModeler::processReal(
     SignatureBrushRealInput input,
     bool terminal, InkStrokeWorkStats& workStats,
     std::vector<InkStrokeDiagnosticSample>* diagnostics) {
-  if (std::isfinite(input.lastMovingSpeed) && input.lastMovingSpeed > 0.0)
-    lastMovingRealSpeed_ = input.lastMovingSpeed;
   const auto modeledStart = processWidths(input, terminal, workStats, diagnostics);
-  auto result = materialize(input.stableCount, workStats, diagnostics);
+  auto result = materialize(input.stableCount, terminal, input.lastMovingSpeed,
+                            workStats, diagnostics);
   result.modeledPointStart = modeledStart;
   return result;
 }
@@ -184,10 +198,8 @@ SignatureBrushTipUpdate SignatureBrushTipModeler::finishDot(
   modeledPoints_.push_back(makeModeledPoint(
       modified, state, nullptr, style_.minimumRadius(),
       style_.maximumRadius()));
-  styledStateScratch_.clear();
-  styledStateScratch_.push_back(
-      {modeledPoints_.front().point, modeledPoints_.front().radius, 0});
-  materializeUpstreamStates(styledStateScratch_, upstreamStateScratch_);
+  spear_.materialize({.body = modeledPoints_}, {}, 0.0, 0.0, 0.0,
+                     styledStateScratch_, upstreamStateScratch_, nullptr);
   return splitUpdate(modeledPoints_, 0, 0);
 }
 
@@ -197,9 +209,7 @@ SignatureBrushTipUpdate SignatureBrushTipModeler::splitUpdate(
   if (sourceStart > upstreamSeam ||
       upstreamSeam - sourceStart > upstreamStateScratch_.size())
     throw std::logic_error("invalid upstream source seam");
-  const std::size_t upstreamStart = upstreamSeam - sourceStart;
-  const std::size_t upstreamCount =
-      std::min(upstreamStart, upstreamStateScratch_.size());
+  const std::size_t upstreamCount = upstreamSeam - sourceStart;
   const auto upstreamStates = std::span<const UpstreamBrushTipState>(
       upstreamStateScratch_);
   return {.modeledPoints = points,
@@ -230,8 +240,7 @@ std::size_t SignatureBrushTipModeler::processWidths(
     if (modeledStart != widthCheckpoint_.index)
       throw std::logic_error("width checkpoint does not match model seam");
     modeledPoints_.resize(modeledStart);
-    velocityWidth_.restore(modeledStart == 0 ? widthInitialSnapshot_
-                                             : widthCheckpoint_.snapshot);
+    velocityWidth_.restore(widthCheckpoint_.snapshot);
   }
   for (std::size_t index = modeledStart; index < input.states.size(); ++index) {
     const auto& modeledInput = input.states[index];
@@ -255,7 +264,7 @@ std::size_t SignatureBrushTipModeler::processWidths(
         style_.minimumRadius(), style_.maximumRadius(), input.timeOffset));
     if (diagnostics != nullptr) {
       const double speed = detail::length(modeled.velocity);
-      const double scale = style_.snapshot().logicalDisplayUnitsPerPageUnit;
+      const double scale = style_.logicalDisplayUnitsPerPageUnit();
       const double displaySpeed = speed * scale;
       const double forward = detail::forwardAcceleration(
           modeled.velocity, modeled.acceleration);
@@ -302,50 +311,91 @@ std::size_t SignatureBrushTipModeler::processWidths(
 }
 
 SignatureBrushTipUpdate SignatureBrushTipModeler::materialize(
-    std::size_t stableCount, InkStrokeWorkStats& workStats,
+    std::size_t stableCount, bool terminal, double lastMovingSpeed,
+    InkStrokeWorkStats& workStats,
     std::vector<InkStrokeDiagnosticSample>* diagnostics) {
   const auto& points = modeledPoints_;
-  const auto styleSnapshot = this->styleSnapshot();
   const std::size_t modelStable = std::min(
       stableCount, points.size());
   const std::size_t widthStable =
       std::min(widthCheckpoint_.index, points.size());
   const std::size_t stablePrefix = std::min(modelStable, widthStable);
-  // Only arclength inside the immutable prefix is guaranteed to survive the
-  // next model replacement. States whose taper safety depends on the mutable
-  // suffix remain replaceable until finish.
-  const std::size_t fixedCount = taperSafeFixedCount(
-      points, stablePrefix, styleSnapshot.maximumTaperDistance, &workStats);
-  if (fixedCount < submittedFixedCount_)
+  if (stablePrefix < submittedFixedCount_)
     throw std::logic_error("upstream fixed frontier moved backwards");
-  const std::size_t suffixStart = submittedFixedCount_;
-  const std::size_t suffixCount = points.size() - suffixStart;
-  workStats.immutableStatesReused += suffixStart;
-  ensureScratchCapacity(styledStateScratch_, suffixCount, &workStats);
-  styleStateSuffix(
-      std::span<const ModeledPoint>(
-          points.data() + static_cast<std::ptrdiff_t>(suffixStart), suffixCount),
-      suffixStart, styleSnapshot, styledStateScratch_, &workStats);
-  ensureScratchCapacity(upstreamStateScratch_, styledStateScratch_.size(),
-                        &workStats);
-  materializeUpstreamStates(styledStateScratch_, upstreamStateScratch_);
-  if (diagnostics != nullptr) for (auto& sample : *diagnostics) {
-    if (!sample.predicted && sample.modeledIndex >= suffixStart &&
-        sample.modeledIndex < points.size())
-      sample.finalRadius = styledStateScratch_[sample.modeledIndex - suffixStart].radius;
+
+  // Stable states are final at once at their ordinary radius; a live update
+  // shapes only the volatile tail after them.
+  detail::SignatureStrokeStyle::Taper taper;
+  TerminalStyling terminalStyling;
+  bool restart = false;
+  std::size_t fixedCount = stablePrefix;
+  if (!terminal && !points.empty()) {
+    taper = volatileSpear(
+        style_, lastMovingSpeed,
+        stablePrefix > 0 ? points[stablePrefix - 1].runningLength : 0.0,
+        points.back().runningLength);
+  } else if (terminal) {
+    const double speed = std::isfinite(lastMovingSpeed) && lastMovingSpeed > 0.0
+        ? lastMovingSpeed
+        : 0.0;
+    const auto styleTaper = style_.taperForSpeed(speed);
+    taper = {.distance = troughAnchoredTaperDistance(points, style_, styleTaper,
+                                                     workStats),
+             .strength = styleTaper.strength};
+    if (taper.active() && submittedFixedCount_ > 0 && !points.empty()) {
+      const double entry = points.back().runningLength - taper.distance;
+      restart = points[submittedFixedCount_ - 1].runningLength > entry;
+    }
+    // Re-extruding the whole stroke once at lift-off is O(N), like the
+    // handoff that follows it. The finished suffix is emitted as volatile
+    // states after the (possibly restarted) fixed prefix.
+    if (restart) submittedFixedCount_ = 0;
+    fixedCount = submittedFixedCount_;
+    terminalStyling = {
+        .speed = speed,
+        .taperDistance = taper.active() ? taper.distance : 0.0,
+        .untaperedRadius = points.empty() ? 0.0 : points.back().radius,
+        .terminalRadius = 0.0};
   }
-  workStats.tipStatesMaterialized +=
-      styledStateScratch_.size();
-  if (diagnostics != nullptr) for (auto& diagnostic : *diagnostics) {
-    if (!diagnostic.predicted && diagnostic.modeledIndex >= suffixStart &&
-        diagnostic.modeledIndex < points.size()) {
-      diagnostic.fixedCenterlineFrontier = fixedCount;
-      diagnostic.contourSourceStart = suffixStart;
-      diagnostic.contourSourceEnd = points.size();
+  const std::size_t suffixStart = submittedFixedCount_;
+  workStats.immutableStatesReused += suffixStart;
+  const double minimumSpan = kMinimumTangentSpanDisplayUnits /
+      style_.logicalDisplayUnitsPerPageUnit();
+  const double bias = spearBias(style_, taper, points, minimumSpan);
+  const std::span<const ModeledPoint> allPoints(points);
+  spear_.materialize({.prefix = allPoints.first(suffixStart),
+                      .body = allPoints.subspan(suffixStart)},
+                     taper, style_.minimumTerminalRadius(), bias, minimumSpan,
+                     styledStateScratch_, upstreamStateScratch_, &workStats);
+  if (terminal) terminalStyling.lateralBias = bias;
+  if (terminal && !styledStateScratch_.empty()) {
+    const auto& endTip = styledStateScratch_.back();
+    terminalStyling.terminalRadius = endTip.radius;
+    terminalStyling.coversContact =
+        detail::distance(endTip.center, points.back().point) <= endTip.radius;
+  }
+  workStats.tipStatesMaterialized += upstreamStateScratch_.size();
+  if (diagnostics != nullptr) {
+    for (auto& diagnostic : *diagnostics) {
+      if (!diagnostic.predicted && diagnostic.modeledIndex >= suffixStart &&
+          diagnostic.modeledIndex < points.size()) {
+        if (taper.active()) {
+          diagnostic.finalRadius =
+              styledStateScratch_[diagnostic.modeledIndex - suffixStart].radius;
+        }
+        diagnostic.fixedCenterlineFrontier = fixedCount;
+        diagnostic.contourSourceStart = suffixStart;
+        diagnostic.contourSourceEnd = points.size();
+      }
     }
   }
   submittedFixedCount_ = fixedCount;
-  return splitUpdate(modeledPoints_, suffixStart, fixedCount);
+  auto result = splitUpdate(modeledPoints_, suffixStart, fixedCount);
+  result.styledStates = styledStateScratch_;
+  result.styledStart = suffixStart;
+  result.restartUpstream = restart;
+  result.terminalStyling = terminalStyling;
+  return result;
 }
 
 SignatureBrushTipUpdate SignatureBrushTipModeler::predict(
@@ -354,8 +404,7 @@ SignatureBrushTipUpdate SignatureBrushTipModeler::predict(
   const auto& realPoints = modeledPoints_;
   if (realPoints.size() < submittedFixedCount_)
     throw std::logic_error("prediction real state range is invalid");
-  const std::size_t realStart =
-      std::min(submittedFixedCount_, realPoints.size());
+  const std::size_t realStart = submittedFixedCount_;
   auto& points = predictionPointScratch_;
   ensureScratchCapacity(points, realPoints.size() - realStart + predicted.size(),
                         nullptr);
@@ -388,7 +437,7 @@ SignatureBrushTipUpdate SignatureBrushTipModeler::predict(
       const std::size_t predictedIndex =
           points.size() - (realPoints.size() - realStart) - 1;
       const double speed = detail::length(state.velocity);
-      const double scale = style_.snapshot().logicalDisplayUnitsPerPageUnit;
+      const double scale = style_.logicalDisplayUnitsPerPageUnit();
       const double forward = detail::forwardAcceleration(
           state.velocity, state.acceleration);
       const double lateral = detail::lateralAcceleration(
@@ -424,19 +473,44 @@ SignatureBrushTipUpdate SignatureBrushTipModeler::predict(
     }
     previous = &points.back();
   }
-  const auto styleSnapshot = style_.snapshotForSpeed(lastMovingRealSpeed_)
-      .snapshotForSpeed(predicted.empty() ? 0.0 : detail::length(predicted.back().velocity))
-      .snapshot();
-  styleStateSuffix(points, realStart, styleSnapshot, styledStateScratch_, nullptr);
-  materializeUpstreamStates(styledStateScratch_, upstreamStateScratch_);
-  if (diagnostics != nullptr) for (auto& sample : *diagnostics) {
-    if (sample.predicted)
-      sample.finalRadius = styledStateScratch_[sample.modeledIndex - realStart].radius;
+  // The spear spans the volatile real tail plus the predicted extension, so
+  // fast strokes lead with the shape they will finish with. It never reaches
+  // the last fixed tip.
+  const double tipSpeed =
+      predicted.empty() ? 0.0 : detail::length(predicted.back().velocity);
+  const detail::SignatureStrokeStyle::Taper predictTaper = points.empty()
+      ? detail::SignatureStrokeStyle::Taper{}
+      : volatileSpear(style_, tipSpeed,
+                      realStart > 0 ? realPoints[realStart - 1].runningLength
+                                    : 0.0,
+                      points.back().runningLength);
+  // The fixed real prefix is read-only context: the segment into the first
+  // volatile tip and its tangent see the same geometry as a live update.
+  const double minimumSpan = kMinimumTangentSpanDisplayUnits /
+      style_.logicalDisplayUnitsPerPageUnit();
+  const double predictBias =
+      spearBias(style_, predictTaper, realPoints, minimumSpan);
+  spear_.materialize(
+      {.prefix = std::span<const ModeledPoint>(realPoints).first(realStart),
+       .body = points},
+      predictTaper, style_.minimumTerminalRadius(), predictBias, minimumSpan,
+      styledStateScratch_, upstreamStateScratch_, nullptr);
+  if (diagnostics != nullptr && predictTaper.active()) {
+    for (auto& sample : *diagnostics) {
+      if (sample.predicted && sample.modeledIndex >= realStart &&
+          sample.modeledIndex - realStart < styledStateScratch_.size()) {
+        sample.finalRadius =
+            styledStateScratch_[sample.modeledIndex - realStart].radius;
+      }
+    }
   }
   // Prediction is entirely replaceable. The copied real tail must remain in
   // the volatile span so a later real update can replace it; it is not a new
   // upstream fixed frontier.
-  return splitUpdate(points, realStart, realStart);
+  auto result = splitUpdate(points, realStart, realStart);
+  result.styledStates = styledStateScratch_;
+  result.styledStart = 0;
+  return result;
 }
 
 }  // namespace margelo::nitro::inksignpdf::detail

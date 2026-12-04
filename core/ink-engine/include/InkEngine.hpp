@@ -10,7 +10,7 @@
 
 namespace margelo::nitro::inksignpdf {
 
-inline constexpr std::uint32_t kInkEngineApiVersion = 8;
+inline constexpr std::uint32_t kInkEngineApiVersion = 10;
 inline constexpr std::size_t kMaxPredictedInputBatch = 64;
 inline constexpr std::size_t kMaxRealInputBatch = 256;
 
@@ -84,6 +84,12 @@ struct InkStrokeWorkStats {
   std::uint64_t modelerScratchBufferGrowth = 0;
   std::uint64_t centerlineScratchBufferGrowth = 0;
   std::uint64_t frameFlatteningCapacityGrowth = 0;
+  // Full-stroke upstream contour extractions (committed or prediction).
+  std::uint64_t contourExtractions = 0;
+  // Contour or segment vector reallocations during extraction. Extraction
+  // refills the caller's contours in place, so this grows only with the
+  // stroke, not per frame.
+  std::uint64_t contourCapacityGrowth = 0;
 };
 
 struct InkStrokeDiagnosticSample {
@@ -127,7 +133,12 @@ struct InkStrokeTerminalDiagnostic {
   double remainingArclength = 0.0;
   double taperMultiplier = 1.0;
   double taperedRadius = 0.0;
+  // True when the finished terminal tip circle covers the unshifted lift
+  // contact; false when a curved-flick lateral shift moves it beyond its radius.
   bool exactContact = false;
+  // Signed inner-normal shift of the tapered tail, as a fraction of each
+  // tip's inset. Zero for straight or slow lifts.
+  double lateralBias = 0.0;
 };
 
 enum class InkStrokeFrameType { Committed, Prediction, Final };
@@ -210,16 +221,37 @@ struct InkStrokePredictionDiagnostics {
   std::uint64_t rendererDrawDurationNanos = 0;
 };
 
+enum class InkStrokeDirtyKind : std::uint32_t {
+  // The changed area is unknown; consumers repaint the previous and current
+  // stroke bounds.
+  Full = 0,
+  // Only the page-space rectangle [min, max] changed.
+  Region = 1,
+  // No geometry changed.
+  Unchanged = 2,
+};
+
+// Page-space area whose rendering changed since the engine's previously
+// returned frame, including geometry that was removed. Mutations that fail
+// keep their changes pending for the next returned frame.
+struct InkStrokeDirtyBounds {
+  InkStrokeDirtyKind kind = InkStrokeDirtyKind::Full;
+  Vec2 min;
+  Vec2 max;
+};
+
 struct InkStrokePredictionFrame {
   // Prediction geometry is a complete disposable snapshot of the current
   // upstream outline collection. It is replaced on every prediction update.
   StrokeContourCollection contours;
 
   InkStrokePredictionDiagnostics diagnostics;
+  InkStrokeDirtyBounds dirty;
 
   void clear() {
     contours.clear();
     diagnostics = {};
+    dirty = {};
   }
 };
 
@@ -232,10 +264,11 @@ struct InkStrokeFrame {
   std::uint64_t revision = 0;
   std::size_t committedPointCount = 0;
   InkStrokePredictionDiagnostics diagnostics;
+  InkStrokeDirtyBounds dirty;
 
   // Live frames: modeledPoints starts at modeledPointStart and is the
   // replacement suffix. Final frames contain the complete centerline and use
-  // start zero.
+  // start zero. Empty when setFrameModeledPointsEnabled(false).
   std::size_t modeledPointStart = 0;
   std::vector<ModeledPoint> modeledPoints;
 
@@ -266,6 +299,18 @@ class InkEngine {
                            InkStrokeFrame& output);
   InkStrokeStatus endBatch(std::span<const InkStrokeInput> inputs,
                         InkStrokeFrame& output);
+  // Applies one real Move batch, then replaces the presentation-only
+  // prediction. The output is a Prediction frame when prediction produced
+  // displayable contours; otherwise it is the complete Committed frame for the
+  // real stroke. A rejected prediction does not fail the call: the frame's
+  // suppressionReason reports it. An empty prediction behaves as updateBatch.
+  InkStrokeStatus updateBatchWithPrediction(
+      std::span<const InkStrokeInput> realInputs,
+      std::span<const InkStrokeInput> predictedInputs, double currentTime,
+      InkStrokeFrame& output);
+  // Discards any prediction and publishes the Committed frame of the active
+  // stroke without new input.
+  InkStrokeStatus republishRealContours(InkStrokeFrame& output);
   void cancel();
 
   // Replaces presentation-only predicted input. The span is borrowed for the
@@ -279,6 +324,11 @@ class InkEngine {
   const std::vector<ModeledPoint>& modeledPoints() const;
   const InkStrokeWorkStats& workStats() const noexcept;
   void recordFrameFlatteningCapacityGrowth() noexcept;
+  // Frames copy modeled points by default. Transports that never read them
+  // disable the copy; modeledPoints() is unaffected.
+  void setFrameModeledPointsEnabled(bool enabled) noexcept {
+    frameModeledPoints_ = enabled;
+  }
   // Enables the replay/debug sink before a stroke starts. Disabled by
   // default so normal live strokes do not allocate, write, or scan samples.
   void enableDiagnostics(bool enabled);
@@ -294,6 +344,7 @@ class InkEngine {
   struct Impl;
   std::unique_ptr<Impl> impl_;
   InkStrokeTerminalDiagnostic terminalDiagnostic_;
+  bool frameModeledPoints_ = true;
 };
 
 }  // namespace margelo::nitro::inksignpdf

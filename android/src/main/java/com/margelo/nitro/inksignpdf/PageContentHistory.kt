@@ -9,14 +9,13 @@ internal class StrokeOutline private constructor(
   val color: Int get() = contourPathData.first().color
   fun withColor(color: Int): StrokeOutline = StrokeOutline(contourPathData.map { it.copy(color = color) })
   val cubicSegmentCount: Int
-    get() = contourPathData.sumOf { data ->
-      data.commands.count { it.type == InkPathCommand.CUBIC }
-    }
+    get() = contourPathData.sumOf { it.cubicSegmentCount }
 
   companion object {
-    fun copyOf(source: StrokeContour): StrokeOutline {
-      val data = CubicStrokePathBuilder.buildData(source)
-      return StrokeOutline(listOf(data))
+    /** Adopts immutable contour paths, such as a final frame's authoritative cubics. */
+    fun of(contours: List<InkPathData>): StrokeOutline {
+      require(contours.isNotEmpty()) { "Native contour collection must not be empty" }
+      return StrokeOutline(contours.toList())
     }
 
     fun copyOf(sources: List<StrokeContour>): StrokeOutline {

@@ -40,7 +40,9 @@ CenterlineState absoluteState(const CurrentInkModeledInput& modeled,
 }  // namespace
 
 CommittedCenterline::CommittedCenterline(CommittedCenterlineConfig config)
-    : modeler_(config.smoothing), predictionWorkspace_(config.smoothing) {
+    : modeler_(config.smoothing, config.logicalDisplayUnitsPerPageUnit),
+      predictionWorkspace_(config.smoothing,
+                           config.logicalDisplayUnitsPerPageUnit) {
   points_.reserve(256);
   normalizedBatchScratch_.reserve(kMaxRealInputBatch);
   rawBatchScratch_.reserve(kMaxRealInputBatch);
@@ -88,6 +90,7 @@ InputStatus CommittedCenterline::replacePredictedInputs(
     std::span<const InkStrokeInput> predictedInputs, double currentTime,
     CommittedCenterlineUpdate& output, std::size_t* acceptedInputCount) {
   output.predictedSuffix.clear();
+  output.predictionBase.reset();
   if (acceptedInputCount != nullptr) *acceptedInputCount = 0;
   if (!normalizer_.inProgress() || !latestRealInput_.has_value()) {
     return {InputStatusCode::NotInProgress,
@@ -142,6 +145,8 @@ InputStatus CommittedCenterline::replacePredictedInputs(
       output.predictedSuffix.push_back(
           absoluteState(predictedModeledScratch_[index], strokeStartTime_));
   }
+  if (const auto& real = modeler_.modeledInputs(); !real.empty())
+    output.predictionBase = absoluteState(real.back(), strokeStartTime_);
   return InputStatus::success();
 }
 
@@ -175,6 +180,7 @@ void CommittedCenterline::fillUpdate(CommittedCenterlineUpdate& output,
   output.modeledRealInputs = std::span<const CurrentInkModeledInput>(modeled)
       .first(realEnd);
   output.predictedSuffix.clear();
+  output.predictionBase.reset();
   lastPublishedStableCount_ = modelState.stableInputCount;
 }
 

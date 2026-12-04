@@ -17,14 +17,17 @@ internal data class InkDirtyRegion(
   val isEmpty: Boolean
     get() = left >= right || top >= bottom
 
-  fun union(other: InkDirtyRegion): InkDirtyRegion = InkDirtyRegion(
+  /** An empty region contributes no area, wherever its coordinates sit. */
+  fun union(other: InkDirtyRegion): InkDirtyRegion = if (other.isEmpty) this
+  else if (isEmpty) other
+  else InkDirtyRegion(
     minOf(left, other.left),
     minOf(top, other.top),
     maxOf(right, other.right),
     maxOf(bottom, other.bottom),
   )
 
-  fun contains(other: InkDirtyRegion): Boolean =
+  fun contains(other: InkDirtyRegion): Boolean = other.isEmpty ||
     left <= other.left && top <= other.top && right >= other.right && bottom >= other.bottom
 
   fun pageBounds(transform: PageTransform): InkBounds {
@@ -93,14 +96,22 @@ internal enum class LowLatencyInkPathRole {
   PREDICTION,
 }
 
+/** How a request's prediction paths are blended with its real paths. */
+internal enum class LowLatencyInkPredictionPresentation {
+  /** Every path is drawn at its own color; prediction is a complete replacement snapshot. */
+  REPLACEMENT,
+  /**
+   * Opaque ink: prediction is drawn behind the real paths at reduced alpha, so only the
+   * predicted tip protruding past the real stroke shows, even where no real path is clipped in.
+   */
+  BEHIND_REAL,
+}
+
 internal data class LowLatencyInkDrawPath(
   val key: String,
   val data: InkPathData,
   val role: LowLatencyInkPathRole,
   val color: Int,
-  val stable: Boolean = false,
-  val stableContourStart: Long = -1L,
-  val stableContourEnd: Long = -1L,
 )
 
 /** The only object retained by AndroidX between submission and callback/commit. */
@@ -135,7 +146,6 @@ internal data class LowLatencyInkFinalSnapshot(
 internal data class LowLatencyInkPresentationAcknowledgement(
   val generation: Long,
   val sequence: Long,
-  val stableBoundary: Long,
 )
 
 internal data class LowLatencyInkDrawRequest(
@@ -148,19 +158,19 @@ internal data class LowLatencyInkDrawRequest(
   val paths: List<LowLatencyInkDrawPath>,
   val realPathCount: Int,
   val predictionPathCount: Int,
+  val predictionPresentation: LowLatencyInkPredictionPresentation =
+    LowLatencyInkPredictionPresentation.REPLACEMENT,
   val reset: Boolean = false,
   val eventAgeAtDeliveryMillis: Long = 0L,
   val dirtyRegionOutsetPx: Int = 1,
   val submitRequestedAtNanos: Long = 0L,
   val changedGeometryCount: Int = 0,
   val copiedGeometryCount: Int = 0,
-  val stableBoundary: Long = 0L,
 ) {
   init {
     require(generation >= 0L)
     require(sequence > 0L)
     require(bufferWidth >= 0 && bufferHeight >= 0)
-    require(paths.none { it.data.commands.isEmpty() })
     require(realPathCount >= 0 && predictionPathCount >= 0)
     require(realPathCount + predictionPathCount == paths.size)
   }
@@ -179,20 +189,14 @@ internal data class LowLatencyInkPayloadDiagnostics(
 internal data class LowLatencyInkDrawDiagnostics(
   val resetCount: Long = 0L,
   val staleRequestCount: Long = 0L,
-  val copiedPathCount: Long = 0L,
-  val pathRecordingCount: Long = 0L,
   val callbackCount: Long = 0L,
   val drawingCallbackCount: Long = 0L,
   val staleCallbackCount: Long = 0L,
-  val cyanRealPathCount: Long = 0L,
-  val magentaPredictionPathCount: Long = 0L,
   val renderedRegionCount: Long = 0L,
   val submitToCallbackStartDurationNanos: Long = 0L,
   val offscreenRecordingDurationNanos: Long = 0L,
   val replacementDurationNanos: Long = 0L,
   val finalMultiBufferSnapshotDrawCount: Long = 0L,
-  val workerStableBitmapPresent: Boolean = false,
-  val workerPathCacheCount: Int = 0,
   val workerOffscreenPresent: Boolean = false,
 )
 
@@ -222,7 +226,5 @@ internal data class LowLatencyInkPresentationDiagnostics(
   val staleDroppedCount: Long = 0L,
   val retainedCommittedContourCount: Int = 0,
   val retainedPredictionContourCount: Int = 0,
-  val stableBoundarySubmitted: Long = 0L,
-  val stableBoundaryAcknowledged: Long = 0L,
   val lastCancellationReason: Int = 0,
 )

@@ -160,8 +160,8 @@ bool writeCsvArtifacts(const Result& result,
   if (stages.centerline) {
     std::ofstream terminal;
     if (!open("-terminal.csv", terminal)) return false;
-    terminal << "# schema=stroke-terminal-v2; distances=page units; radii=page units\n";
-    terminal << "operation,stroke,last_valid_moving_speed,normalized_terminal_speed,selected_taper_distance,remaining_arclength,taper_multiplier,tapered_radius,exact_contact,crossing_remaining_at_0_75,crossing_remaining_at_0_50,crossing_remaining_at_0_25\n";
+    terminal << "# schema=stroke-terminal-v3; distances=page units; radii=page units\n";
+    terminal << "operation,stroke,last_valid_moving_speed,normalized_terminal_speed,selected_taper_distance,remaining_arclength,taper_multiplier,tapered_radius,exact_contact,crossing_remaining_at_0_75,crossing_remaining_at_0_50,crossing_remaining_at_0_25,lateral_bias\n";
     for (const Record& record : result.records) if (record.frameType == InkStrokeFrameType::Final && record.terminal.valid) {
       const auto& value = record.terminal;
       auto crossing = [&](double fraction) {
@@ -175,7 +175,7 @@ bool writeCsvArtifacts(const Result& result,
                << value.lastValidMovingSpeed << ',' << value.normalizedTerminalSpeed << ','
                << value.selectedTaperDistance << ',' << value.remainingArclength << ','
                << value.taperMultiplier << ',' << value.taperedRadius << ',' << (value.exactContact ? 1 : 0) << ','
-               << crossing(0.75) << ',' << crossing(0.50) << ',' << crossing(0.25) << '\n';
+               << crossing(0.75) << ',' << crossing(0.50) << ',' << crossing(0.25) << ',' << value.lateralBias << '\n';
     }
   }
   if (stages.centerline) {

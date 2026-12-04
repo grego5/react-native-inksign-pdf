@@ -34,23 +34,24 @@ internal object PdfiumExporter {
       page.strokes.flatMap { stroke -> stroke.contourPathData.map { stroke.color } }
     }.toIntArray()
     val pathCommandOffsets = IntArray(paths.size + 1)
-    val pathCommands = paths.flatMap { it.second.commands }
     var commandOffset = 0
     paths.indices.forEach { index ->
       pathCommandOffsets[index] = commandOffset
-      commandOffset += paths[index].second.commands.size
+      commandOffset += paths[index].second.commandCount
     }
     pathCommandOffsets[paths.size] = commandOffset
-    val pathCommandTypes = IntArray(pathCommands.size) { pathCommands[it].type }
-    val pathCoordinates = FloatArray(pathCommands.size * 6) { index ->
-      val command = pathCommands[index / 6]
-      when (index % 6) {
-        0 -> command.x
-        1 -> command.y
-        2 -> command.c1x
-        3 -> command.c1y
-        4 -> command.c2x
-        else -> command.c2y
+    // Six coordinates per command in InkPathCommand order: x, y, c1x, c1y, c2x, c2y.
+    val pathCommandTypes = IntArray(commandOffset)
+    val pathCoordinates = FloatArray(commandOffset * 6)
+    var command = 0
+    paths.forEach { (_, data) ->
+      data.forEachCommand { type, x, y, c1x, c1y, c2x, c2y ->
+        pathCommandTypes[command] = type
+        val offset = command * 6
+        pathCoordinates[offset] = x; pathCoordinates[offset + 1] = y
+        pathCoordinates[offset + 2] = c1x; pathCoordinates[offset + 3] = c1y
+        pathCoordinates[offset + 4] = c2x; pathCoordinates[offset + 5] = c2y
+        command += 1
       }
     }
 

@@ -1,5 +1,6 @@
 package com.margelo.nitro.inksignpdf
 
+import android.os.Build
 import android.view.InputDevice
 import android.view.MotionEvent
 import kotlin.math.PI
@@ -10,18 +11,19 @@ import kotlin.math.sin
 /** Reads Android motion samples for native input conversion. */
 internal object InkMotionEventSamples {
   const val CURRENT_SAMPLE_POSITION = -1
+  private const val NANOS_TO_MILLIS = 1e-6
 
   inline fun withMotionSample(
     event: MotionEvent,
     pointerIndex: Int,
     historyPosition: Int,
-    block: (Float, Float, Long, Float, Float, Float) -> Boolean,
+    block: (Float, Float, Double, Float, Float, Float) -> Boolean,
   ): Boolean {
     return if (historyPosition == CURRENT_SAMPLE_POSITION) {
       block(
         event.getX(pointerIndex),
         event.getY(pointerIndex),
-        event.eventTime,
+        eventTimeMillis(event),
         event.getPressure(pointerIndex),
         event.getAxisValue(MotionEvent.AXIS_TILT, pointerIndex),
         event.getAxisValue(MotionEvent.AXIS_ORIENTATION, pointerIndex),
@@ -30,7 +32,7 @@ internal object InkMotionEventSamples {
       block(
         event.getHistoricalX(pointerIndex, historyPosition),
         event.getHistoricalY(pointerIndex, historyPosition),
-        event.getHistoricalEventTime(historyPosition),
+        historicalEventTimeMillis(event, historyPosition),
         event.getHistoricalPressure(pointerIndex, historyPosition),
         event.getHistoricalAxisValue(
           MotionEvent.AXIS_TILT,
@@ -45,6 +47,21 @@ internal object InkMotionEventSamples {
       )
     }
   }
+
+  /** Event time in fractional uptime milliseconds, nanosecond-backed on API 34+. */
+  fun eventTimeMillis(event: MotionEvent): Double =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+      event.eventTimeNanos * NANOS_TO_MILLIS
+    } else {
+      event.eventTime.toDouble()
+    }
+
+  fun historicalEventTimeMillis(event: MotionEvent, historyPosition: Int): Double =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+      event.getHistoricalEventTimeNanos(historyPosition) * NANOS_TO_MILLIS
+    } else {
+      event.getHistoricalEventTime(historyPosition).toDouble()
+    }
 
   fun isSupportedTool(toolType: Int): Boolean {
     return toolType == MotionEvent.TOOL_TYPE_FINGER ||
