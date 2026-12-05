@@ -251,7 +251,6 @@ InputStatus CommittedCenterline::processBatch(
     rawBatchScratch_.push_back(makeRawInput(normalizedBatchScratch_[index], strokeStartTime_,
                                sourceStart + index));
   }
-  points_.reserve(points_.size() + normalizedBatchScratch_.size());
   modeler_.extend(
       std::span<const CurrentInkRawInput>(rawBatchScratch_),
       normalizedBatchScratch_.back().time - strokeStartTime_,
