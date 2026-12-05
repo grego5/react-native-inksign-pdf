@@ -513,7 +513,13 @@ void CurrentInkInputModeler::rebuild(
   std::size_t sourceOccurrence = anchor != nullptr
       ? anchor->modeledSourceIndex % kModeledSourceStride : 0;
   modeledInputs_.resize(std::min(oldStableCount, modeledInputs_.size()));
-  modeledInputs_.reserve(modeledInputs_.size() + modeledSampleScratch_.size());
+  const auto requiredCapacity = modeledInputs_.size() + modeledSampleScratch_.size();
+  if (requiredCapacity > modeledInputs_.capacity()) {
+    const auto capacity = modeledInputs_.capacity();
+    const auto doubled = capacity > modeledInputs_.max_size() / 2
+        ? modeledInputs_.max_size() : capacity * 2;
+    modeledInputs_.reserve(std::max(requiredCapacity, doubled));
+  }
   for (std::size_t index = 0; index < modeledSampleScratch_.size(); ++index) {
     const ModeledSample& sample = modeledSampleScratch_[index];
     if (sample.rawSourceIndex == previousRawSourceIndex) {
