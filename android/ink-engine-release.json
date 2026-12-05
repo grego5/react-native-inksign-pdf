@@ -1,18 +1,18 @@
 {
   "format": 1,
   "repository": "https://github.com/grego5/react-native-inksign-pdf",
-  "releaseTag": "ink-engine-1.0.0",
-  "archive": "ink-engine-1.0.0-android-static.zip",
-  "archiveBytes": 21785673,
-  "archiveSha256": "38cb9dfb732dd84991837825dbeb2545fbee3f631761aa5af576e1777ee7dc9e",
+  "releaseTag": "ink-engine-1.1.0",
+  "archive": "ink-engine-1.1.0-android-static.zip",
+  "archiveBytes": 22091045,
+  "archiveSha256": "98d094b8590cde24703e2b7b36b21100afd513bbe4566b097563efb72c5d4f06",
   "checksumsAsset": "SHA256SUMS",
   "checksumsAssetBytes": 550,
-  "checksumsAssetSha256": "2b83103a920674018174d654b3ae7b988b4c0478047d3039d8894994abcb1f94",
-  "releaseManifestBytes": 1013,
-  "releaseManifestSha256": "519474ac38d01cdd669895bd346770305ddaa85f8ad41c9dcabad817dbac0484",
-  "sourceRevision": "f64cb5d4570662a284933850cc1f1153f99741ed",
+  "checksumsAssetSha256": "64cc3bf58501414b636e0f3900ce915d4376c3f0d2d3540b01940ac24077fc0f",
+  "releaseManifestBytes": 1016,
+  "releaseManifestSha256": "81dd8af6762a8671a340338afd52878fb99af736b924a2663c62cfdf32b6040f",
+  "sourceRevision": "6719a48ae54ebd9e60c69b47e2e60b61445207b5",
   "ndkVersion": "27.1.12297006",
-  "apiVersion": 8,
+  "apiVersion": 10,
   "perfettoTrace": false,
   "abis": [
     "arm64-v8a",
@@ -22,14 +22,14 @@
     "arm64-v8a": {
       "archive": "libinkengine_arm64-v8a.a",
       "metadata": "libinkengine_arm64-v8a.a.json",
-      "sizeBytes": 55621788,
-      "sha256": "053cd996949758594adff70dcc9b853772b148226cb24f1d6d7bc416b3789437"
+      "sizeBytes": 56423364,
+      "sha256": "2684cdb9ebd52aea4353ddffdfa1dd7080053ea5aa4b6447085787d5d2b14623"
     },
     "x86_64": {
       "archive": "libinkengine_x86_64.a",
       "metadata": "libinkengine_x86_64.a.json",
-      "sizeBytes": 54457174,
-      "sha256": "962bb777923002f55b94c41b937a2a8e644dbe12db0bf02ea684db87ca6200c8"
+      "sizeBytes": 55240334,
+      "sha256": "43699dae088c2f1bc2e6f8f3a955e682259a3ef78138233e163196557cc5d668"
     }
   }
 }

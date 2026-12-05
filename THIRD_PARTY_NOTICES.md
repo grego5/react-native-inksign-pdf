@@ -18,7 +18,7 @@ the Apache License 2.0. Its pinned revision and license are documented in
 `core/third_party/abseil-cpp/UPSTREAM.md` and `core/third_party/abseil-cpp/LICENSE`.
 
 Normal Android package builds do not ship these Google Ink or Abseil source
-trees. Gradle downloads the pinned `ink-engine-1.0.0-android-static.zip`
+trees. Gradle downloads the pinned `ink-engine-1.1.0-android-static.zip`
 release and verifies it before linking the ABI-specific static archives. The
 release contains the corresponding Google Ink and Abseil license files; the
 release pin and checksums are maintained in `android/ink-engine-release.json`.

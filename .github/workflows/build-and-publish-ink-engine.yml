@@ -6,7 +6,7 @@ on:
       release_tag:
         description: Immutable GitHub release tag for the ink-engine artifacts
         required: true
-        default: ink-engine-1.0.0
+        default: ink-engine-1.1.0
       reuse_run_id:
         description: Existing successful InkEngine run ID whose ABI artifacts should be republished (leave empty to build)
         required: false
