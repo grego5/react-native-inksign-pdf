@@ -251,6 +251,13 @@ InputStatus CommittedCenterline::processBatch(
     rawBatchScratch_.push_back(makeRawInput(normalizedBatchScratch_[index], strokeStartTime_,
                                sourceStart + index));
   }
+  const auto requiredCapacity = points_.size() + normalizedBatchScratch_.size();
+  if (requiredCapacity > points_.capacity()) {
+    const auto capacity = points_.capacity();
+    const auto doubled = capacity > points_.max_size() / 2
+        ? points_.max_size() : capacity * 2;
+    points_.reserve(std::max(requiredCapacity, doubled));
+  }
   modeler_.extend(
       std::span<const CurrentInkRawInput>(rawBatchScratch_),
       normalizedBatchScratch_.back().time - strokeStartTime_,
