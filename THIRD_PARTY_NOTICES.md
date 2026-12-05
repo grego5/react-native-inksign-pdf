@@ -25,8 +25,8 @@ release pin and checksums are maintained in `android/ink-engine-release.json`.
 
 ## PDFium
 
-The `core/third_party/pdfium` package contains PDFium `160.0.8165.0` from
-`chromium/8165` at commit `1f02bc7d908ab301fa2a2babd87226a19311ff38`.
+The `core/third_party/pdfium` package contains PDFium `160.0.8193.0` from
+`chromium/8193` at commit `ae33e57aff13857a4dd73b4bf59d399ab6d51da7`.
 Android links static archives built with NDK `27.1.12297006` and pinned
 `bblanchon/pdfium-binaries` tooling. Release provenance, archive sizes, and
 SHA-256 checksums are recorded in `core/third_party/pdfium/manifest.json`.
