@@ -84,7 +84,6 @@ extension DocumentCore {
     }
     let pages = state.pages.enumerated().map { pageIndex, page in
       ExportPageSnapshot(pageIndex: pageIndex,
-                         pageID: page.id,
                          geometry: page.geometry,
                          drawingData: page.history.content.drawing.dataRepresentation(),
                          textAnnotations: page.history.content.textAnnotations,
@@ -142,11 +141,11 @@ extension DocumentCore {
 
 struct ExportPageSnapshot {
   let pageIndex: Int
-  let pageID: UUID
   let geometry: PageGeometry
   let drawingData: Data
   let textAnnotations: [InkSignPdfTextAnnotation]
-  var sourceGeometry: PageGeometry? = nil
+  /// Geometry of the source page before pending rotation; checked against the source PDF.
+  let sourceGeometry: PageGeometry
 }
 
 struct ExportSnapshot {

@@ -34,12 +34,11 @@ enum InkSignPdfPdfiumExporter {
       throw InkSignPdfPdfiumExporterError.invalidPageOrder
     }
     let resources = InkSignPdfCoreTextExportResources()
-    var runs: [InkSignPdfPdfiumExportRun] = []
+    var lines: [InkSignPdfPdfiumExportLine] = []
     var paths: [InkSignPdfPdfiumExportPath] = []
-    var lineID = 0
     for snapshot in pages {
       let page = metadata[snapshot.pageIndex]
-      let expected = snapshot.sourceGeometry ?? snapshot.geometry
+      let expected = snapshot.sourceGeometry
       guard sameRect(page.mediaBox, expected.mediaBox),
             sameRect(page.visibleBox, expected.visibleBox), page.rotation == expected.rotation else {
         throw InkSignPdfPdfiumExporterError.invalidOutput("source geometry differs from captured state")
@@ -50,21 +49,17 @@ enum InkSignPdfPdfiumExporter {
         }
         let color = try argb(layout.color)
         for line in layout.lines {
-          for (order, prepared) in line.runs.enumerated() {
+          let exported = InkSignPdfPdfiumExportLine()
+          exported.pageIndex = snapshot.pageIndex
+          exported.text = line.text
+          exported.baseRightToLeft = layout.isRTL
+          exported.color = color
+          exported.transform = layout.transform
+          exported.runs = line.runs.map { prepared in
             let run = InkSignPdfPdfiumExportRun()
-            run.pageIndex = snapshot.pageIndex
-            run.lineID = lineID
-            run.lineText = line.text
             run.sourceRange = prepared.sourceRange
-            run.rightToLeft = prepared.isRTL
-            run.baseRightToLeft = layout.isRTL
-            run.visualOrder = order
             run.fontIndex = prepared.fontIndex
             run.fontSize = prepared.fontSize
-            run.color = color
-            run.transform = layout.transform
-            run.hasClip = layout.clip != nil
-            run.clip = layout.clip ?? .zero
             run.glyphs = prepared.glyphs.map { value in
               let glyph = InkSignPdfPdfiumExportGlyph()
               glyph.glyphID = UInt32(value.glyphID)
@@ -73,9 +68,9 @@ enum InkSignPdfPdfiumExporter {
               glyph.position = value.position
               return glyph
             }
-            runs.append(run)
+            return run
           }
-          lineID += 1
+          lines.append(exported)
         }
       }
       guard let drawing = try? PKDrawing(data: snapshot.drawingData) else {
@@ -92,7 +87,7 @@ enum InkSignPdfPdfiumExporter {
     let output = try stage("pdfium_serialization") {
       try InkSignPdfPdfiumBackend.write(data: source, pages: metadata,
         rotations: pages.map { NSNumber(value: $0.geometry.rotation) },
-        paths: paths, runs: runs, fonts: resources.fonts)
+        paths: paths, lines: lines, fonts: resources.fonts)
     }
     try stage("output_write") { try output.write(to: outputURL, options: .atomic) }
     guard validatePDFKit else { return }

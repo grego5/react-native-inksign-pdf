@@ -122,9 +122,11 @@ Resource contracts: [Android lifecycle](android/view-lifecycle.md),
 
 ### Layout and editing
 
-- Dimensions are hard limits; `maxLines` caps complete lines without forcing a
-  count. Preview/export share retained lines. Programmatic values clip overflow;
-  bounded editors admit fitting input and allow deletion after reflow.
+- Dimensions are layout limits: lines wrap to the width and only complete lines
+  that fit the height are retained; `maxLines` caps complete lines without forcing
+  a count. Preview/export share retained lines and draw them unclipped, so glyph
+  overhang may extend slightly past the box. Programmatic values drop lines that
+  do not fit; bounded editors admit fitting input and allow deletion after reflow.
 - Manual width and height are independently optional. Supplied dimensions fix
   physical intervals at the tap; omitted dimensions grow within page capacity.
   Horizontal growth anchors to logical start/end or center. Vertical growth

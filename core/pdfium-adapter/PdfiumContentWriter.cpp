@@ -3,7 +3,6 @@
 #include "pdfium-adapter/PdfiumLibraryInternal.hpp"
 #include <fpdf_edit.h>
 #include <fpdf_save.h>
-#include <fpdf_ppo.h>
 #include <fpdf_transformpage.h>
 #include <algorithm>
 #include <cmath>
@@ -95,22 +94,17 @@ class ScopedPageObject final {
 };
 
 struct ShapedGlyph final {
-  std::size_t runIndex;
   std::uint32_t sourceCluster;
   std::size_t outputOrder;
-  int fontIndex;
   std::uint32_t glyphId;
   std::u16string unicode;
   float x;
   float baselineFromTop;
-  float fontSize;
-  std::int32_t color;
   float horizontalScale = 1.0f;
   std::uint16_t cid = 0;
 };
 
 struct ShapedSegment final {
-  std::size_t runIndex;
   std::size_t sourceStart;
   std::size_t sourceLength;
   int fontIndex;
@@ -118,9 +112,17 @@ struct ShapedSegment final {
   float baselineFromTop;
   float fontSize;
   float advance;
-  std::int32_t color;
   std::vector<ShapedGlyph> glyphs;
-  bool prepositioned = false;
+};
+
+/** A logical line with its segments in visual order and layout-local glyphs. */
+struct ResolvedLine final {
+  int pageIndex;
+  std::u16string text;
+  bool baseRightToLeft;
+  std::int32_t color;
+  std::array<float, 6> transform;
+  std::vector<ShapedSegment> segments;
 };
 
 struct TextPlacement final {
@@ -406,7 +408,7 @@ std::string writeImpl(
     const std::vector<float>& textRunGeometry,
     const std::vector<std::int32_t>& textRunColors,
     const std::vector<float>& textRunTransforms,
-    const std::vector<std::optional<std::array<float, 4>>>& textRunClips,
+    const std::vector<PdfiumPositionedLine>& positionedLines,
     const std::vector<std::int32_t>& pageRotations,
     const std::vector<std::vector<std::uint8_t>>& fontResources,
     const std::vector<std::int32_t>& explicitFontSelections,
@@ -416,7 +418,7 @@ std::string writeImpl(
     bool forceSubsetSaveFailureForTesting,
     std::int32_t inkColor,
     std::vector<std::uint8_t>& candidateBytes) {
-  if ((!textRunClips.empty() && textRunClips.size() != textRunTexts.size()) || !shapeText || (!pathColors.empty() && pathColors.size() != pathPageIndices.size()) ||
+  if ((!shapeText && !textRunTexts.empty()) || (!pathColors.empty() && pathColors.size() != pathPageIndices.size()) ||
       pageIndices.empty() || pageDimensions.size() != pageIndices.size() * 2 ||
       explicitFontSelections.size() != fontResources.size() ||
       pageRotations.size() != pageIndices.size() ||
@@ -505,8 +507,8 @@ std::string writeImpl(
   std::vector<std::map<std::uint16_t, std::u16string>> unicodeByFont(fontResources.size());
   std::vector<std::map<std::uint16_t, std::uint16_t>> glyphByCid(fontResources.size());
   std::vector<std::uint16_t> maximumCid(fontResources.size(), 0);
-  std::vector<std::vector<ShapedSegment>> shapedLines;
-  shapedLines.reserve(runsByLine.size());
+  std::vector<ResolvedLine> lines;
+  lines.reserve(runsByLine.size() + positionedLines.size());
   for (const auto& [lineKey, lineRunIndices] : runsByLine) {
     const auto firstRun = lineRunIndices.front();
     const auto& lineText = textRunTexts[firstRun];
@@ -527,14 +529,15 @@ std::string writeImpl(
       const auto geometry = run * 5;
       const auto sourceStart = static_cast<std::size_t>(textRunSourceRanges[run * 2]);
       const auto sourceLength = static_cast<std::size_t>(textRunSourceRanges[run * 2 + 1]);
-      if ((!textRunClips.empty() && textRunClips[run] != textRunClips[firstRun]) ||
-          textRunTexts[run] != lineText || textRunBaseDirections[run] != textRunBaseDirections[firstRun] ||
+      if (textRunTexts[run] != lineText || textRunBaseDirections[run] != textRunBaseDirections[firstRun] ||
           textRunAlignments[run] != textAlignment ||
           textRunColors[run] != lineColor ||
           textRunGeometry[geometry] != boundsLeft ||
           textRunGeometry[geometry + 1] != boundsRight ||
           textRunGeometry[geometry + 2] != baseline ||
           textRunGeometry[geometry + 3] != fontSize ||
+          !std::equal(textRunTransforms.begin() + run * 6, textRunTransforms.begin() + run * 6 + 6,
+                      textRunTransforms.begin() + firstRun * 6) ||
           sourceStart != expectedSourceStart) {
         return "Resolved text segments do not share one complete line layout";
       }
@@ -563,22 +566,19 @@ std::string writeImpl(
       const auto fontIndex = textRunFontIndices[run];
       const auto estimatedAdvance = textRunGeometry[run * 5 + 4];
       ShapedSegment segment{
-          run, sourceStart, sourceLength, fontIndex, 0, baseline, fontSize,
-          estimatedAdvance, textRunColors[run], {}};
+          sourceStart, sourceLength, fontIndex, 0, baseline, fontSize, estimatedAdvance, {}};
       if (fontIndex >= 0 && sourceLength > 0) {
         const auto& bytes = fontResources[static_cast<std::size_t>(fontIndex)];
-        auto shaped = shapeText(run, bytes,
+        auto shaped = shapeText(bytes,
           std::u16string_view(lineText).substr(sourceStart, sourceLength),
           (textRunBidiLevels[run] & 1) != 0, fontSize);
         if (shaped.error.empty() && !shaped.glyphs.empty()) {
           segment.advance = shaped.advance;
-          segment.prepositioned = shaped.prepositioned;
           segment.glyphs.reserve(shaped.glyphs.size());
           for (auto& glyph : shaped.glyphs) {
-            segment.glyphs.push_back({run,
+            segment.glyphs.push_back({
               static_cast<std::uint32_t>(sourceStart + glyph.sourceOffset), glyph.order,
-              fontIndex, glyph.glyphId, std::move(glyph.unicode), glyph.x,
-              shaped.prepositioned ? glyph.y : baseline + glyph.y, fontSize, lineColor});
+              glyph.glyphId, std::move(glyph.unicode), glyph.x, baseline + glyph.y});
           }
           totalAdvance += segment.advance;
         } else {
@@ -604,7 +604,6 @@ std::string writeImpl(
     float cursor = alignment == 1 ? boundsLeft + (boundsWidth - laidOutWidth) / 2.0f
         : alignment == 2 ? boundsRight - laidOutWidth : boundsLeft;
     for (auto& segment : visualSegments) {
-      if (segment.prepositioned) continue;
       const float segmentWidth = segment.advance * horizontalScale;
       segment.originX = cursor;
       for (auto& glyph : segment.glyphs) {
@@ -613,29 +612,78 @@ std::string writeImpl(
       }
       cursor += segmentWidth;
     }
-    shapedLines.push_back(std::move(visualSegments));
+    std::array<float, 6> transform{};
+    std::copy_n(textRunTransforms.begin() + firstRun * 6, 6, transform.begin());
+    lines.push_back({lineKey.first, lineText, textRunBaseDirections[firstRun] != 0,
+                     lineColor, transform, std::move(visualSegments)});
+  }
+
+  for (const auto& positioned : positionedLines) {
+    if (positioned.pageIndex < 0 ||
+        static_cast<std::size_t>(positioned.pageIndex) >= pageIndices.size() ||
+        !std::all_of(positioned.transform.begin(), positioned.transform.end(),
+                     [](float value) { return std::isfinite(value); })) {
+      return "Positioned text line metadata is invalid";
+    }
+    ResolvedLine line{positioned.pageIndex, positioned.text, positioned.baseRightToLeft,
+                      positioned.color, positioned.transform, {}};
+    line.segments.reserve(positioned.runs.size());
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> sourceRanges;
+    for (const auto& run : positioned.runs) {
+      if (run.fontIndex < 0 || static_cast<std::size_t>(run.fontIndex) >= fontResources.size() ||
+          !std::isfinite(run.fontSize) || run.fontSize <= 0 || run.sourceLength == 0 ||
+          run.sourceStart > positioned.text.size() ||
+          run.sourceLength > positioned.text.size() - run.sourceStart || run.glyphs.empty()) {
+        return "Positioned text run metadata is invalid";
+      }
+      sourceRanges.emplace_back(run.sourceStart, run.sourceLength);
+      ShapedSegment segment{run.sourceStart, run.sourceLength, run.fontIndex,
+          run.glyphs.front().x, run.glyphs.front().y, run.fontSize, 0, {}};
+      segment.glyphs.reserve(run.glyphs.size());
+      for (const auto& glyph : run.glyphs) {
+        if (glyph.sourceOffset >= run.sourceLength ||
+            !std::isfinite(glyph.x) || !std::isfinite(glyph.y)) {
+          return "Positioned text glyph is invalid";
+        }
+        segment.glyphs.push_back({run.sourceStart + glyph.sourceOffset, glyph.order,
+            glyph.glyphId, glyph.unicode, glyph.x, glyph.y});
+      }
+      line.segments.push_back(std::move(segment));
+    }
+    std::sort(sourceRanges.begin(), sourceRanges.end());
+    std::size_t expectedSourceStart = 0;
+    for (const auto& [start, length] : sourceRanges) {
+      if (start != expectedSourceStart) {
+        return "Positioned text runs overlap or leave a gap in the logical line";
+      }
+      expectedSourceStart += length;
+    }
+    if (expectedSourceStart != positioned.text.size()) {
+      return "Positioned text runs do not cover the full logical line";
+    }
+    lines.push_back(std::move(line));
   }
 
   std::vector<std::uint16_t> nextCid(fontResources.size(), 0);
-  for (auto& line : shapedLines) {
-    std::vector<ShapedGlyph*> logicalGlyphs;
-    for (auto& segment : line) {
-      for (auto& glyph : segment.glyphs) logicalGlyphs.push_back(&glyph);
+  for (auto& line : lines) {
+    // Each glyph keeps its owning segment, which carries the font.
+    std::vector<std::pair<ShapedGlyph*, int>> logicalGlyphs;
+    for (auto& segment : line.segments) {
+      for (auto& glyph : segment.glyphs) logicalGlyphs.emplace_back(&glyph, segment.fontIndex);
     }
-    std::sort(logicalGlyphs.begin(), logicalGlyphs.end(), [](const auto* left, const auto* right) {
-      return left->sourceCluster != right->sourceCluster
-          ? left->sourceCluster < right->sourceCluster
-          : left->outputOrder < right->outputOrder;
+    std::sort(logicalGlyphs.begin(), logicalGlyphs.end(), [](const auto& left, const auto& right) {
+      return left.first->sourceCluster != right.first->sourceCluster
+          ? left.first->sourceCluster < right.first->sourceCluster
+          : left.first->outputOrder < right.first->outputOrder;
     });
-    for (auto* glyph : logicalGlyphs) {
-      if (glyph->fontIndex < 0 ||
-          static_cast<std::size_t>(glyph->fontIndex) >= fontResources.size() ||
+    for (auto [glyph, fontIndex] : logicalGlyphs) {
+      if (fontIndex < 0 || static_cast<std::size_t>(fontIndex) >= fontResources.size() ||
           glyph->glyphId > 0xFFFF ||
-          nextCid[static_cast<std::size_t>(glyph->fontIndex)] == 0xFFFF) {
+          nextCid[static_cast<std::size_t>(fontIndex)] == 0xFFFF) {
         glyph->cid = 0;
         continue;
       }
-      const auto font = static_cast<std::size_t>(glyph->fontIndex);
+      const auto font = static_cast<std::size_t>(fontIndex);
       glyph->cid = ++nextCid[font];
       unicodeByFont[font].emplace(glyph->cid, glyph->unicode);
       glyphByCid[font].emplace(glyph->cid, static_cast<std::uint16_t>(glyph->glyphId));
@@ -675,8 +723,8 @@ std::string writeImpl(
   }
 
   bool needsFallbackText = false;
-  for (const auto& line : shapedLines) {
-    for (const auto& segment : line) {
+  for (const auto& line : lines) {
+    for (const auto& segment : line.segments) {
       bool available = segment.fontIndex >= 0 && !segment.glyphs.empty() &&
           fontAvailable[static_cast<std::size_t>(segment.fontIndex)];
       if (available && std::any_of(segment.glyphs.begin(), segment.glyphs.end(),
@@ -799,10 +847,9 @@ std::string writeImpl(
         static_cast<std::uint32_t>(color) & 0xFF,
         (static_cast<std::uint32_t>(color) >> 24) & 0xFF);
   };
-  auto textMatrix = [&](std::size_t runIndex, float x, float baselineTop,
-                             double visibleBoxLeft, double visibleBoxTop,
-                             float horizontalScale = 1.0f) {
-    const auto* t = textRunTransforms.data() + runIndex * 6;
+  auto textMatrix = [](const std::array<float, 6>& t, float x, float baselineTop,
+                       double visibleBoxLeft, double visibleBoxTop,
+                       float horizontalScale = 1.0f) {
     return FS_MATRIX{t[0] * horizontalScale, -t[1] * horizontalScale, -t[2], t[3],
       static_cast<float>(visibleBoxLeft + t[0] * x + t[2] * baselineTop + t[4]),
       static_cast<float>(visibleBoxTop - (t[1] * x + t[3] * baselineTop + t[5]))};
@@ -810,9 +857,8 @@ std::string writeImpl(
 
 
 
-  std::size_t lineIndex = 0;
-  for (const auto& [lineKey, lineRunIndices] : runsByLine) {
-    const int pageIndex = lineKey.first;
+  for (const auto& line : lines) {
+    const int pageIndex = line.pageIndex;
     auto page = pageFor(pageIndex);
     if (page == nullptr) return "Text run page index is invalid";
     float visibleBoxLeft = 0.0f, visibleBoxBottom = 0.0f;
@@ -821,12 +867,9 @@ std::string writeImpl(
                               &visibleBoxRight, &visibleBoxTop)) {
       return "PDFium could not read the page visible bounds for text";
     }
-    auto& segments = shapedLines[lineIndex++];
-    std::sort(segments.begin(), segments.end(), [&](const auto& left, const auto& right) {
-      return textRunVisualOrder[left.runIndex] < textRunVisualOrder[right.runIndex];
-    });
-    const auto& lineText = textRunTexts[lineRunIndices.front()];
-    const bool baseDirectionRtl = textRunBaseDirections[lineRunIndices.front()] != 0;
+    const auto& segments = line.segments;
+    const auto& lineText = line.text;
+    const bool baseDirectionRtl = line.baseRightToLeft;
     std::vector<std::unique_ptr<ScopedPageObject>> lineObjects;
     std::vector<TextPlacement> placements;
 
@@ -848,21 +891,21 @@ std::string writeImpl(
             break;
           }
           auto object = std::make_unique<ScopedPageObject>(FPDFPageObj_CreateTextObj(
-              rawDocument, loadedFonts[static_cast<std::size_t>(glyph.fontIndex)]->get(),
-              glyph.fontSize));
+              rawDocument, loadedFonts[static_cast<std::size_t>(segment.fontIndex)]->get(),
+              segment.fontSize));
           const std::uint32_t cid = glyph.cid;
-          const FS_MATRIX matrix = textMatrix(glyph.runIndex, glyph.x, glyph.baselineFromTop,
+          const FS_MATRIX matrix = textMatrix(line.transform, glyph.x, glyph.baselineFromTop,
                                                visibleBoxLeft, visibleBoxTop, glyph.horizontalScale);
           if (object->get() == nullptr ||
               !FPDFText_SetCharcodes(object->get(), &cid, 1) ||
               !FPDFTextObj_SetTextRenderMode(object->get(), FPDF_TEXTRENDERMODE_FILL) ||
-              !setTextColor(object->get(), glyph.color) ||
+              !setTextColor(object->get(), line.color) ||
               !FPDFPageObj_TransformF(object->get(), &matrix)) {
             canDrawGlyphs = false;
             break;
           }
           segmentPlacements.push_back(
-              {pageIndex, glyph.fontSize, matrix});
+              {pageIndex, segment.fontSize, matrix});
           segmentObjects.push_back(std::move(object));
         }
       }
@@ -890,11 +933,11 @@ std::string writeImpl(
         utf16.push_back(static_cast<FPDF_WCHAR>(character));
       }
       utf16.push_back(0);
-      const FS_MATRIX matrix = textMatrix(segment.runIndex, segment.originX, segment.baselineFromTop,
+      const FS_MATRIX matrix = textMatrix(line.transform, segment.originX, segment.baselineFromTop,
                                            visibleBoxLeft, visibleBoxTop);
       if (!FPDFText_SetText(textObject.get(), utf16.data()) ||
           !FPDFTextObj_SetTextRenderMode(textObject.get(), FPDF_TEXTRENDERMODE_FILL) ||
-          !setTextColor(textObject.get(), segment.color) ||
+          !setTextColor(textObject.get(), line.color) ||
           !FPDFPageObj_TransformF(textObject.get(), &matrix)) {
         return "PDFium could not set best-effort text contents or placement";
       }
@@ -927,65 +970,12 @@ std::string writeImpl(
       }
     }
 
-    const auto& clip = textRunClips.empty()
-        ? std::optional<std::array<float, 4>>{} : textRunClips[lineRunIndices.front()];
-    std::unique_ptr<ScopedPage> clippedPage;
-    FPDF_PAGE destination = page;
-    if (clip) {
-      const auto& bounds = *clip;
-      if (!std::all_of(bounds.begin(), bounds.end(), [](float value) { return std::isfinite(value); }) ||
-          bounds[2] <= bounds[0] || bounds[3] <= bounds[1])
-        return "Text clip rectangle is invalid";
-      clippedPage = std::make_unique<ScopedPage>(FPDFPage_New(rawDocument, pageCount,
-          visibleBoxRight - visibleBoxLeft, visibleBoxTop - visibleBoxBottom));
-      if (clippedPage->get() == nullptr) return "Could not create isolated text page";
-      destination = clippedPage->get();
-    }
     for (std::size_t objectIndex = 0; objectIndex < lineObjects.size(); ++objectIndex) {
-      auto& object = lineObjects[objectIndex];
-      if (clip) FPDFPageObj_Transform(object->get(), 1, 0, 0, 1, -visibleBoxLeft, -visibleBoxBottom);
-      if (!FPDFPage_InsertObject(destination, object->get())) {
+      if (!FPDFPage_InsertObject(page, lineObjects[objectIndex]->get())) {
         return "PDFium could not insert a shaped text glyph";
       }
-      object->release();
-      const auto& placement = placements[objectIndex];
-      recordTextPlacement(placement);
-    }
-    if (clip) {
-      if (!FPDFPage_GenerateContent(destination)) return "Could not generate isolated text content";
-      const auto run = lineRunIndices.front();
-      const auto transform = run * 6;
-      // Captured layout orientation is a quarter turn; its rectangle remains axis-aligned.
-      const float a = textRunTransforms[transform], b = textRunTransforms[transform + 1];
-      const float c = textRunTransforms[transform + 2], d = textRunTransforms[transform + 3];
-      if (!((std::abs(b) < 0.001f && std::abs(c) < 0.001f) ||
-            (std::abs(a) < 0.001f && std::abs(d) < 0.001f)))
-        return "Text clip requires a rectilinear layout transform";
-      float left = std::numeric_limits<float>::max(), bottom = left;
-      float right = std::numeric_limits<float>::lowest(), top = right;
-      for (float x : {(*clip)[0], (*clip)[2]}) {
-        for (float y : {(*clip)[1], (*clip)[3]}) {
-          const float px = a * x + c * y + textRunTransforms[transform + 4];
-          const float py = visibleBoxTop - visibleBoxBottom -
-              (b * x + d * y + textRunTransforms[transform + 5]);
-          left = std::min(left, px); right = std::max(right, px);
-          bottom = std::min(bottom, py); top = std::max(top, py);
-        }
-      }
-      const auto clipPath = FPDF_CreateClipPath(left, bottom, right, top);
-      if (clipPath == nullptr) return "Could not create text clip";
-      FPDFPage_InsertClipPath(destination, clipPath);
-      FPDF_DestroyClipPath(clipPath);
-      const auto xobject = FPDF_NewXObjectFromPage(rawDocument, rawDocument, pageCount);
-      if (xobject == nullptr) return "Could not create clipped text form";
-      ScopedPageObject form(FPDF_NewFormObjectFromXObject(xobject));
-      FPDF_CloseXObject(xobject);
-      if (form.get() == nullptr) return "Could not instantiate clipped text form";
-      FPDFPageObj_Transform(form.get(), 1, 0, 0, 1, visibleBoxLeft, visibleBoxBottom);
-      if (!FPDFPage_InsertObject(page, form.get())) return "Could not insert clipped text form";
-      form.release();
-      clippedPage.reset();
-      FPDFPage_Delete(rawDocument, pageCount);
+      lineObjects[objectIndex]->release();
+      recordTextPlacement(placements[objectIndex]);
     }
   }
 
@@ -1141,7 +1131,7 @@ PdfiumError PdfiumContentWriter::write(const std::vector<std::uint8_t>& sourceBy
       input.textRunGeometry,
       input.textRunColors,
       input.textRunTransforms,
-      input.textRunClips,
+      input.positionedLines,
       input.pageRotations,
       input.fontResources,
       input.explicitFontSelections, shapeText, input.pathColors,

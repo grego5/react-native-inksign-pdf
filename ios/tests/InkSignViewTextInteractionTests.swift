@@ -987,10 +987,10 @@ final class InkSignViewTextInteractionTests: XCTestCase, InkSignViewTestSupport 
                                        fontSize: latin.fontSize,
                                        isRTL: true)
     let snapshot = ExportPageSnapshot(pageIndex: 0,
-                                      pageID: state.pages[0].id,
                                       geometry: geometry,
                                       drawingData: PKDrawing().dataRepresentation(),
-                                      textAnnotations: [latin, rtl])
+                                      textAnnotations: [latin, rtl],
+                                      sourceGeometry: state.pages[0].sourceGeometry)
     let policy = InkSignPdfCacheArtifactPolicy.shared
     let output = try policy.allocateExportScratch()
     defer { policy.deleteExact(output) }

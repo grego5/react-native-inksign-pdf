@@ -16,6 +16,10 @@
 - PDFium carries source pages and annotations into the output and embeds module
   text and vector ink. CoreText supplies positioned glyphs and exact font tables;
   unsupported font instances reject export. Resources belong to one export.
+- The bridge submits one positioned line per committed line: text, base direction,
+  color, and transform, with visual-order runs carrying source ranges, font indices,
+  resolved font sizes, and layout-local glyph positions. The shared writer places
+  them as given, without shaping or line alignment.
   Equal resolved CoreText fonts reuse prepared resources; distinct instances
   still deduplicate identical font bytes after validation.
 - The default editor, preview, and export face is static `ArialMT`. CoreText
@@ -26,11 +30,12 @@
   complete lines shown in the committed preview.
 - `InkSignPdfTextRenderer.positionedLines` owns committed line selection and baselines.
   CoreText resource preparation uses those lines and retains UTF-16 clusters,
-  glyph positions, captured transforms, and local clips as owned values.
+  glyph positions, and captured transforms as owned values.
 - Logical start/end alignment resolves against the saved text direction and
   places each line inside the unchanged physical flow rectangle.
 - Module text uses embedded glyphs with Unicode mappings and logical ActualText.
-  Hard-bounded text uses isolated clipped forms; source content remains unclipped.
+  Glyphs are unclipped page objects sharing one embedded font per resource; the
+  common writer subsets it when glyph mappings and font rights allow.
 - Signatures use filled vector contours approximating the app's opaque circular
   pen and recorded variable diameter.
 - Unsupported PencilKit ink fails export. Signature output is not pixel-identical

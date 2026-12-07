@@ -236,7 +236,7 @@ extern "C" bool ReactNativeInkSignPdfPdfiumSessionLifecycleSmoke() {
   std::vector<std::uint8_t> signedBytes;
   const auto signedCandidate = PdfiumContentWriter::write(
       textPdf("[10 20 110 220]", "", 90), content,
-      [](auto, auto, auto, bool, float) { return PdfiumShapedRun{}; }, signedBytes);
+      [](auto, auto, bool, float) { return PdfiumShapedRun{}; }, signedBytes);
   if (!signedCandidate) return false;
   auto signedSession = PdfiumDocumentSession::open(signedBytes);
   PdfiumPageMetadata signedMetadata;

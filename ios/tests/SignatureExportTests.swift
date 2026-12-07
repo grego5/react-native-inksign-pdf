@@ -8,7 +8,7 @@ import XCTest
 @testable import ReactNativeInkSignPdf
 
 final class SignatureExportTests: XCTestCase, InkSignViewTestSupport {
-  func testNativeExportEmbedsTextAndInkWithClippingAndSourcePreservation() throws {
+  func testNativeExportEmbedsTextAndInkWithSourcePreservation() throws {
     let sourceURL = temporaryPDFURL("native-export-source")
     let outputURL = temporaryPDFURL("native-export-output")
     defer {
@@ -82,10 +82,10 @@ final class SignatureExportTests: XCTestCase, InkSignViewTestSupport {
       boundedAnnotation.replacingText(boundedText, pageSize: geometry.visibleBox.size),
     ]
     let snapshot = ExportPageSnapshot(pageIndex: 0,
-                                      pageID: UUID(),
                                       geometry: geometry,
                                       drawingData: drawing.dataRepresentation(),
-                                      textAnnotations: text)
+                                      textAnnotations: text,
+                                      sourceGeometry: geometry)
     do {
       try InkSignPdfPdfiumExporter.write(sourceURL: sourceURL,
                                          pages: [snapshot],
@@ -132,6 +132,13 @@ final class SignatureExportTests: XCTestCase, InkSignViewTestSupport {
     let pdfBytes = try Data(contentsOf: outputURL)
     XCTAssertFalse(String(decoding: pdfBytes, as: UTF8.self).contains("/Subtype /Image"),
                     "This vector source and its module annotations contain no raster fallback.")
+    let formCount: (Data) -> Int = { data in
+      let text = String(decoding: data, as: UTF8.self)
+      let pattern = try! NSRegularExpression(pattern: #"/Subtype\s*/Form\b"#)
+      return pattern.numberOfMatches(in: text, range: NSRange(text.startIndex..., in: text))
+    }
+    XCTAssertEqual(formCount(pdfBytes), formCount(try Data(contentsOf: sourceURL)),
+                   "Module text is drawn on the page with shared fonts, not in added forms.")
     let pdfAttachment = XCTAttachment(data: pdfBytes, uniformTypeIdentifier: "com.adobe.pdf")
     pdfAttachment.name = "bounded-text-native-ios-export.pdf"
     pdfAttachment.lifetime = .keepAlways
@@ -213,12 +220,12 @@ final class SignatureExportTests: XCTestCase, InkSignViewTestSupport {
                           path: PKStrokePath(controlPoints: [point], creationDate: Date()),
                           transform: .identity,
                           mask: nil)
+    let geometry = PageGeometry(mediaBox: page.bounds(for: .mediaBox), rotation: page.rotation)
     let snapshot = ExportPageSnapshot(pageIndex: 0,
-                                      pageID: UUID(),
-                                      geometry: PageGeometry(mediaBox: page.bounds(for: .mediaBox),
-                                                             rotation: page.rotation),
+                                      geometry: geometry,
                                       drawingData: PKDrawing(strokes: [stroke]).dataRepresentation(),
-                                      textAnnotations: [])
+                                      textAnnotations: [],
+                                      sourceGeometry: geometry)
 
     XCTAssertThrowsError(try InkSignPdfPdfiumExporter.write(sourceURL: sourceURL,
                                                             pages: [snapshot],
@@ -229,6 +236,61 @@ final class SignatureExportTests: XCTestCase, InkSignViewTestSupport {
         return
       }
       XCTAssertTrue(reason.contains("unsupportedInk"))
+    }
+  }
+
+  func testPositionedLinesKeepRunFontSizesAndRejectOverlappingRuns() throws {
+    let sourceURL = temporaryPDFURL("positioned-line-source")
+    defer { try? FileManager.default.removeItem(at: sourceURL) }
+    try writeVectorSource(to: sourceURL, mediaBox: CGRect(x: 0, y: 0, width: 612, height: 792))
+    let source = try Data(contentsOf: sourceURL)
+    let pages = try InkSignPdfPdfiumBackend.inspect(data: source)
+    let resources = InkSignPdfCoreTextExportResources()
+    let layout = try resources.prepare(
+      InkSignPdfTextAnnotation(id: 1, text: "AB",
+                               bounds: CGRect(x: 60, y: 70, width: 200, height: 40), fontSize: 18),
+      pageSize: pages[0].visibleBox.size)
+    let prepared = try XCTUnwrap(layout.lines.first?.runs.first)
+    XCTAssertEqual(prepared.glyphs.count, 2)
+    let first = prepared.glyphs[0], second = prepared.glyphs[1]
+    func run(_ range: NSRange, size: CGFloat,
+             _ glyphs: [InkSignPdfExportGlyph]) -> InkSignPdfPdfiumExportRun {
+      let run = InkSignPdfPdfiumExportRun()
+      run.sourceRange = range
+      run.fontIndex = prepared.fontIndex
+      run.fontSize = size
+      run.glyphs = glyphs.map { value in
+        let glyph = InkSignPdfPdfiumExportGlyph()
+        glyph.glyphID = UInt32(value.glyphID)
+        glyph.sourceOffset = value.sourceOffset
+        glyph.unicode = value.unicode
+        glyph.position = value.position
+        return glyph
+      }
+      return run
+    }
+    func write(_ runs: [InkSignPdfPdfiumExportRun]) throws -> Data {
+      let line = InkSignPdfPdfiumExportLine()
+      line.pageIndex = 0
+      line.text = "AB"
+      line.color = 0xff000000
+      line.transform = layout.transform
+      line.runs = runs
+      return try InkSignPdfPdfiumBackend.write(
+        data: source, pages: pages, rotations: [NSNumber(value: pages[0].rotation)],
+        paths: [], lines: [line], fonts: resources.fonts)
+    }
+
+    // The writer reopens the candidate and checks each glyph's saved font size.
+    let mixed = try write([run(NSRange(location: 0, length: 1), size: 18, [first]),
+                           run(NSRange(location: 1, length: 1), size: 30, [second])])
+    let page = try XCTUnwrap(PDFDocument(data: mixed)?.page(at: 0))
+    XCTAssertTrue((page.string ?? "").filter { !$0.isWhitespace }.contains("AB"),
+                  "Exported text: \(page.string ?? "")")
+
+    XCTAssertThrowsError(try write([run(NSRange(location: 0, length: 2), size: 18, [first, second]),
+                                    run(NSRange(location: 1, length: 1), size: 18, [second])])) {
+      XCTAssertTrue($0.localizedDescription.contains("overlap"), "\($0)")
     }
   }
 

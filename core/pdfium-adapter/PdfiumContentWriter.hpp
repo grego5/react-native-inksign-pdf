@@ -1,11 +1,15 @@
 #pragma once
 
 #include "pdfium-adapter/PdfiumDocumentSession.hpp"
-#include <functional>
 #include <array>
+#include <functional>
 
 namespace margelo::nitro::inksignpdf::pdfium {
 
+/** One glyph. `sourceOffset` is the UTF-16 offset from its run's source start;
+ * `order` is its output order within the run. Shaped glyphs carry run-relative
+ * x and baseline-relative y; positioned glyphs carry layout-local x and baseline y.
+ */
 struct PdfiumPositionedGlyph final {
   std::uint32_t sourceOffset = 0;
   std::size_t order = 0;
@@ -19,13 +23,29 @@ struct PdfiumShapedRun final {
   std::vector<PdfiumPositionedGlyph> glyphs;
   float advance = 0;
   std::string error;
-  // CoreText supplies final layout-local positions/baselines. Android supplies
-  // relative run positions, which the writer places using its line alignment.
-  bool prepositioned = false;
 };
 
 using PdfiumTextShaper = std::function<PdfiumShapedRun(
-    std::size_t, std::span<const std::uint8_t>, std::u16string_view, bool, float)>;
+    std::span<const std::uint8_t>, std::u16string_view, bool, float)>;
+
+/** A run already shaped and positioned by the platform layout. */
+struct PdfiumPositionedRun final {
+  std::uint32_t sourceStart = 0;
+  std::uint32_t sourceLength = 0;
+  std::int32_t fontIndex = 0;
+  float fontSize = 0;
+  std::vector<PdfiumPositionedGlyph> glyphs;
+};
+
+/** A complete logical line whose runs, in visual order, cover `text`. */
+struct PdfiumPositionedLine final {
+  std::int32_t pageIndex = 0;
+  std::u16string text;
+  bool baseRightToLeft = false;
+  std::int32_t color = static_cast<std::int32_t>(0xFF000000u);
+  std::array<float, 6> transform{1, 0, 0, 1, 0, 0};
+  std::vector<PdfiumPositionedRun> runs;
+};
 
 /** Owned compact export buffers. Index/range units are UTF-16; transforms are
  * saved layout-to-canonical matrices. No platform object escapes into the writer.
@@ -41,9 +61,9 @@ struct PdfiumContentInput final {
   std::vector<std::int32_t> textRunSourceRanges, textRunBidiLevels, textRunVisualOrder;
   std::vector<std::int32_t> textRunBaseDirections, textRunAlignments, textRunFontIndices;
   std::vector<float> textRunGeometry, textRunTransforms;
-  // Optional per-run layout-local hard bounds: left, top, right, bottom.
-  std::vector<std::optional<std::array<float, 4>>> textRunClips;
   std::vector<std::int32_t> textRunColors, explicitFontSelections;
+  // Lines laid out by the platform; they bypass shaping and line alignment.
+  std::vector<PdfiumPositionedLine> positionedLines;
   std::vector<std::vector<std::uint8_t>> fontResources;
   bool maySubsetFonts = true;
   bool forceSubsetSaveFailureForTesting = false;

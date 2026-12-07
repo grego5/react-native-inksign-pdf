@@ -158,7 +158,10 @@ requires a foreground presenter; explicit inputs do not.
 
 Text options include direction, alignment, font, fontSize, color, maxLines and
 verticalAnchor. Bounds use `{ x, y, width, height }` in displayed page points.
-Bounds are hard limits; maxLines caps complete lines without forcing extra lines.
+Bounds are layout limits: text wraps to the width and only complete lines that fit
+the height are kept. Lines are not clipped, so glyph edges (accents, overhanging
+letters) may extend slightly past the box. maxLines caps complete lines without
+forcing extra lines.
 Manual placement accepts width and height independently: `{ width: 180 }` wraps
 and grows vertically; `{ height: 60 }` grows horizontally within the page.
 Text grows from logical start and top by default; snapped text grows above its rule.

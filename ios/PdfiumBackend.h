@@ -12,7 +12,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) CGSize displaySize;
 @end
 
-/// Detached export values; construct before submitting to the serial PDF queue.
+/// Detached export values built and consumed on the serial PDF queue during one write.
+/// Positions are layout-local; sourceOffset is a UTF-16 offset in the line text.
 @interface InkSignPdfPdfiumExportGlyph : NSObject
 @property(nonatomic) uint32_t glyphID;
 @property(nonatomic) NSInteger sourceOffset;
@@ -20,21 +21,22 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic) CGPoint position;
 @end
 
+/// One CoreText run with its resolved font and size.
 @interface InkSignPdfPdfiumExportRun : NSObject
-@property(nonatomic) NSInteger pageIndex;
-@property(nonatomic) NSInteger lineID;
-@property(nonatomic, copy) NSString *lineText;
 @property(nonatomic) NSRange sourceRange;
-@property(nonatomic) BOOL rightToLeft;
-@property(nonatomic) BOOL baseRightToLeft;
-@property(nonatomic) NSInteger visualOrder;
 @property(nonatomic) NSInteger fontIndex;
 @property(nonatomic) CGFloat fontSize;
+@property(nonatomic, copy) NSArray<InkSignPdfPdfiumExportGlyph *> *glyphs;
+@end
+
+/// One complete logical line; runs are in visual order and cover the text.
+@interface InkSignPdfPdfiumExportLine : NSObject
+@property(nonatomic) NSInteger pageIndex;
+@property(nonatomic, copy) NSString *text;
+@property(nonatomic) BOOL baseRightToLeft;
 @property(nonatomic) uint32_t color;
 @property(nonatomic) CGAffineTransform transform;
-@property(nonatomic) BOOL hasClip;
-@property(nonatomic) CGRect clip;
-@property(nonatomic, copy) NSArray<InkSignPdfPdfiumExportGlyph *> *glyphs;
+@property(nonatomic, copy) NSArray<InkSignPdfPdfiumExportRun *> *runs;
 @end
 
 @interface InkSignPdfPdfiumExportPath : NSObject
@@ -93,10 +95,10 @@ typedef NS_ENUM(NSInteger, InkSignPdfPdfiumAssemblyOperation) {
                          pages:(NSArray<InkSignPdfPdfiumPageMetadata *> *)pages
                      rotations:(NSArray<NSNumber *> *)rotations
                          paths:(NSArray<InkSignPdfPdfiumExportPath *> *)paths
-                          runs:(NSArray<InkSignPdfPdfiumExportRun *> *)runs
+                         lines:(NSArray<InkSignPdfPdfiumExportLine *> *)lines
                          fonts:(NSArray<NSData *> *)fonts
                          error:(NSError * _Nullable * _Nullable)error
-    NS_SWIFT_NAME(write(data:pages:rotations:paths:runs:fonts:));
+    NS_SWIFT_NAME(write(data:pages:rotations:paths:lines:fonts:));
 + (nullable NSArray<InkSignPdfPdfiumPageMetadata *> *)inspectData:(NSData *)data
                                                           error:(NSError * _Nullable * _Nullable)error
     NS_SWIFT_NAME(inspect(data:));

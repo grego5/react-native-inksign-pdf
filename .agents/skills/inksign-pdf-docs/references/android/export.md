@@ -13,7 +13,9 @@
   and text as positioned PDF text objects, then serializes a candidate.
   Each ink path supplies its captured color; viewer pen changes do not recolor it.
 - JNI owns marshaling and output-file IO. The shared content writer owns PDF
-  embedding/validation; Android's adapter supplies HarfBuzz-shaped clusters.
+  embedding/validation; Android's adapter supplies HarfBuzz-shaped clusters with
+  line bounds, which the writer aligns and scales. Android and iOS positioned
+  lines converge before font embedding and page insertion.
 - Reopen the candidate with PDFium and validate page metadata, object counts, path
   geometry, text font sizes, and placements before atomically publishing it.
 - Export leaves source files and the working document unchanged. Text shaping and

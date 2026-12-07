@@ -14,10 +14,10 @@ struct InkSignPdfExportTextRun {
   let fontIndex: Int
   let fontSize: CGFloat
   let sourceRange: NSRange
-  let isRTL: Bool
   let glyphs: [InkSignPdfExportGlyph]
 }
 
+/// Runs are in CoreText visual order.
 struct InkSignPdfExportTextLine {
   let text: String
   let runs: [InkSignPdfExportTextRun]
@@ -26,7 +26,6 @@ struct InkSignPdfExportTextLine {
 struct InkSignPdfExportTextLayout {
   let lines: [InkSignPdfExportTextLine]
   let transform: CGAffineTransform
-  let clip: CGRect?
   let color: String
   let isRTL: Bool
 }
@@ -88,12 +87,12 @@ final class InkSignPdfCoreTextExportResources {
         }
         return InkSignPdfExportTextRun(fontIndex: fontIndex, fontSize: CTFontGetSize(font),
                                       sourceRange: NSRange(location: range.location, length: range.length),
-                                      isRTL: CTRunGetStatus(run).contains(.rightToLeft), glyphs: output)
+                                      glyphs: output)
       }
       return InkSignPdfExportTextLine(text: positioned.text, runs: prepared)
     }
     return InkSignPdfExportTextLayout(lines: lines, transform: layout.transform,
-                                     clip: layout.clip, color: annotation.textColor, isRTL: annotation.isRTL)
+                                     color: annotation.textColor, isRTL: annotation.isRTL)
   }
 
   private func index(for font: CTFont) throws -> Int {

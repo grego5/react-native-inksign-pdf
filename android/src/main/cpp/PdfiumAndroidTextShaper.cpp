@@ -14,7 +14,7 @@ struct BufferCloser { void operator()(hb_buffer_t* value) const { if (value) hb_
 }
 
 margelo::nitro::inksignpdf::pdfium::PdfiumShapedRun shapeAndroidPdfText(
-    std::size_t, std::span<const std::uint8_t> bytes,
+    std::span<const std::uint8_t> bytes,
     std::u16string_view text, bool rtl, float fontSize) {
   using namespace margelo::nitro::inksignpdf::pdfium;
   PdfiumShapedRun result;

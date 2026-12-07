@@ -148,9 +148,16 @@ std::vector<std::uint8_t> ownedBytes(NSData *data) {
 
 @implementation InkSignPdfPdfiumExportRun
 - (instancetype)init {
+  if ((self = [super init])) _glyphs = @[];
+  return self;
+}
+@end
+
+@implementation InkSignPdfPdfiumExportLine
+- (instancetype)init {
   if ((self = [super init])) {
-    _lineText = @"";
-    _glyphs = @[];
+    _text = @"";
+    _runs = @[];
     _transform = CGAffineTransformIdentity;
   }
   return self;
@@ -189,7 +196,7 @@ std::vector<std::uint8_t> ownedBytes(NSData *data) {
                 pages:(NSArray<InkSignPdfPdfiumPageMetadata *> *)pages
             rotations:(NSArray<NSNumber *> *)rotations
                 paths:(NSArray<InkSignPdfPdfiumExportPath *> *)paths
-                 runs:(NSArray<InkSignPdfPdfiumExportRun *> *)runs
+                lines:(NSArray<InkSignPdfPdfiumExportLine *> *)lines
                 fonts:(NSArray<NSData *> *)fonts
                 error:(NSError **)error {
   try {
@@ -198,7 +205,7 @@ std::vector<std::uint8_t> ownedBytes(NSData *data) {
       return nil;
     };
     const auto maxIndex = std::numeric_limits<std::int32_t>::max();
-    if (data.length > maxIndex || pages.count > maxIndex || runs.count > maxIndex ||
+    if (data.length > maxIndex || pages.count > maxIndex || lines.count > maxIndex ||
         rotations.count != pages.count) return invalid("Invalid export snapshot size");
     auto indexFits = [maxIndex](NSInteger value) { return value >= 0 && value <= maxIndex; };
     pdfium::PdfiumContentInput input;
@@ -229,56 +236,50 @@ std::vector<std::uint8_t> ownedBytes(NSData *data) {
       for (NSNumber *value in path.coordinates) input.pathCoordinates.push_back(value.floatValue);
       input.pathCommandOffsets.push_back(static_cast<std::int32_t>(input.pathCommandTypes.size()));
     }
-    std::vector<pdfium::PdfiumShapedRun> shapedRuns;
-    for (InkSignPdfPdfiumExportRun *run in runs) {
-      if (!indexFits(run.pageIndex) || !indexFits(run.lineID) || !indexFits(run.visualOrder) ||
-          !indexFits(run.fontIndex) || run.sourceRange.location > static_cast<NSUInteger>(maxIndex) ||
-          run.sourceRange.length > static_cast<NSUInteger>(maxIndex) ||
-          run.sourceRange.location > run.lineText.length ||
-          run.sourceRange.length > run.lineText.length - run.sourceRange.location)
-        return invalid("Invalid export text range");
-      std::u16string text(run.lineText.length, 0);
-      [run.lineText getCharacters:reinterpret_cast<unichar *>(text.data())
-                           range:NSMakeRange(0, run.lineText.length)];
-      input.textRunPageIndices.push_back(static_cast<std::int32_t>(run.pageIndex));
-      input.textRunLineIds.push_back(static_cast<std::int32_t>(run.lineID));
-      input.textRunTexts.push_back(std::move(text));
-      input.textRunSourceRanges.push_back(static_cast<std::int32_t>(run.sourceRange.location));
-      input.textRunSourceRanges.push_back(static_cast<std::int32_t>(run.sourceRange.length));
-      input.textRunBidiLevels.push_back(run.rightToLeft ? 1 : 0);
-      input.textRunBaseDirections.push_back(run.baseRightToLeft ? 1 : 0);
-      input.textRunVisualOrder.push_back(static_cast<std::int32_t>(run.visualOrder));
-      input.textRunAlignments.push_back(0);
-      input.textRunFontIndices.push_back(static_cast<std::int32_t>(run.fontIndex));
-      input.textRunColors.push_back(static_cast<std::int32_t>(run.color));
-      input.textRunGeometry.insert(input.textRunGeometry.end(), {0, 0, 0, static_cast<float>(run.fontSize), 0});
-      const auto matrix = run.transform;
-      input.textRunTransforms.insert(input.textRunTransforms.end(), {
+    auto utf16 = [](NSString *value) {
+      std::u16string result(value.length, 0);
+      [value getCharacters:reinterpret_cast<unichar *>(result.data()) range:NSMakeRange(0, value.length)];
+      return result;
+    };
+    input.positionedLines.reserve(lines.count);
+    for (InkSignPdfPdfiumExportLine *line in lines) {
+      if (!indexFits(line.pageIndex) || line.text.length > static_cast<NSUInteger>(maxIndex))
+        return invalid("Invalid export text line");
+      pdfium::PdfiumPositionedLine positioned;
+      positioned.pageIndex = static_cast<std::int32_t>(line.pageIndex);
+      positioned.text = utf16(line.text);
+      positioned.baseRightToLeft = line.baseRightToLeft;
+      positioned.color = static_cast<std::int32_t>(line.color);
+      const auto matrix = line.transform;
+      positioned.transform = {
           static_cast<float>(matrix.a), static_cast<float>(matrix.b), static_cast<float>(matrix.c),
-          static_cast<float>(matrix.d), static_cast<float>(matrix.tx), static_cast<float>(matrix.ty)});
-      if (run.hasClip) {
-        input.textRunClips.push_back(std::array<float, 4>{
-            static_cast<float>(CGRectGetMinX(run.clip)), static_cast<float>(CGRectGetMinY(run.clip)),
-            static_cast<float>(CGRectGetMaxX(run.clip)), static_cast<float>(CGRectGetMaxY(run.clip))});
-      } else input.textRunClips.push_back(std::nullopt);
-      pdfium::PdfiumShapedRun shaped;
-      shaped.prepositioned = true;
-      for (InkSignPdfPdfiumExportGlyph *glyph in run.glyphs) {
-        if (glyph.sourceOffset < static_cast<NSInteger>(run.sourceRange.location) ||
-            static_cast<NSUInteger>(glyph.sourceOffset) >= NSMaxRange(run.sourceRange))
-          return invalid("Invalid export glyph cluster");
-        std::u16string unicode(glyph.unicode.length, 0);
-        [glyph.unicode getCharacters:reinterpret_cast<unichar *>(unicode.data())
-                               range:NSMakeRange(0, glyph.unicode.length)];
-        shaped.glyphs.push_back({static_cast<std::uint32_t>(glyph.sourceOffset - run.sourceRange.location),
-            shaped.glyphs.size(), glyph.glyphID, std::move(unicode),
-            static_cast<float>(glyph.position.x), static_cast<float>(glyph.position.y)});
+          static_cast<float>(matrix.d), static_cast<float>(matrix.tx), static_cast<float>(matrix.ty)};
+      positioned.runs.reserve(line.runs.count);
+      for (InkSignPdfPdfiumExportRun *run in line.runs) {
+        if (!indexFits(run.fontIndex) || run.sourceRange.location > line.text.length ||
+            run.sourceRange.length > line.text.length - run.sourceRange.location)
+          return invalid("Invalid export text range");
+        pdfium::PdfiumPositionedRun positionedRun;
+        positionedRun.sourceStart = static_cast<std::uint32_t>(run.sourceRange.location);
+        positionedRun.sourceLength = static_cast<std::uint32_t>(run.sourceRange.length);
+        positionedRun.fontIndex = static_cast<std::int32_t>(run.fontIndex);
+        positionedRun.fontSize = static_cast<float>(run.fontSize);
+        positionedRun.glyphs.reserve(run.glyphs.count);
+        for (InkSignPdfPdfiumExportGlyph *glyph in run.glyphs) {
+          if (glyph.sourceOffset < static_cast<NSInteger>(run.sourceRange.location) ||
+              static_cast<NSUInteger>(glyph.sourceOffset) >= NSMaxRange(run.sourceRange))
+            return invalid("Invalid export glyph cluster");
+          positionedRun.glyphs.push_back({
+              static_cast<std::uint32_t>(glyph.sourceOffset - run.sourceRange.location),
+              positionedRun.glyphs.size(), glyph.glyphID, utf16(glyph.unicode),
+              static_cast<float>(glyph.position.x), static_cast<float>(glyph.position.y)});
+        }
+        positioned.runs.push_back(std::move(positionedRun));
       }
-      shapedRuns.push_back(std::move(shaped));
+      input.positionedLines.push_back(std::move(positioned));
     }
     std::vector<std::uint8_t> output;
-    const auto failure = pdfium::PdfiumContentWriter::write(ownedBytes(data), input,
-        [&](std::size_t index, auto, auto, bool, float) { return shapedRuns.at(index); }, output);
+    const auto failure = pdfium::PdfiumContentWriter::write(ownedBytes(data), input, {}, output);
     if (!failure) { report(error, failure); return nil; }
     return [NSData dataWithBytes:output.data() length:output.size()];
   } catch (const std::exception& exception) {

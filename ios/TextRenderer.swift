@@ -132,7 +132,6 @@ enum InkSignPdfTextRenderer {
       let layout = positionedLines(annotation, pageSize: pageSize, color: color)
       context.saveGState()
       context.concatenate(layout.transform)
-      if let clip = layout.clip { context.clip(to: clip) }
       context.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
       for line in layout.lines {
         context.textPosition = line.baseline
@@ -153,7 +152,6 @@ enum InkSignPdfTextRenderer {
   struct PositionedLayout {
     let lines: [PositionedLine]
     let transform: CGAffineTransform
-    let clip: CGRect?
   }
 
   /// Positions the exact lines used by committed drawing and vector export.
@@ -194,8 +192,7 @@ enum InkSignPdfTextRenderer {
     }
     return PositionedLayout(lines: lines,
                             transform: annotation.layoutToCanonical(
-                              mediaBox: CGRect(origin: .zero, size: pageSize)),
-                            clip: annotation.flowBounds)
+                              mediaBox: CGRect(origin: .zero, size: pageSize)))
   }
 
   static func color(from value: String) -> UIColor? {
