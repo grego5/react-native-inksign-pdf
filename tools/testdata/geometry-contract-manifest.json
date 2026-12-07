@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "contract": "stroke replay geometry and canonical frame transport",
+  "fixtures": [
+    {
+      "name": "signature",
+      "outline_segments": { "min": 52, "max": 52 },
+      "chord_length_ceiling": 16.136296518398016,
+      "contour_count": 1,
+      "serialized_frame_bytes": 4232,
+      "transport_hash": "0xd821d357cdfc2a7c"
+    },
+    {
+      "name": "tight-loop",
+      "outline_segments": { "min": 54, "max": 54 },
+      "chord_length_ceiling": 4.794213279439002,
+      "contour_count": 1,
+      "serialized_frame_bytes": 4392,
+      "transport_hash": "0x8d48673ffd7a44d0"
+    },
+    {
+      "name": "reversal",
+      "outline_segments": { "min": 43, "max": 43 },
+      "chord_length_ceiling": 25.02204229398059,
+      "contour_count": 1,
+      "serialized_frame_bytes": 3512,
+      "transport_hash": "0x02e9b47f93f018d6"
+    },
+    {
+      "name": "sharp-corners",
+      "outline_segments": { "min": 45, "max": 45 },
+      "chord_length_ceiling": 26.208913408843067,
+      "contour_count": 1,
+      "serialized_frame_bytes": 3672,
+      "transport_hash": "0x5909fa439971e949"
+    },
+    {
+      "name": "low-speed-jitter",
+      "outline_segments": { "min": 23, "max": 23 },
+      "chord_length_ceiling": 1.2706631175833456,
+      "contour_count": 1,
+      "serialized_frame_bytes": 1912,
+      "transport_hash": "0x747541f8648db48a"
+    },
+    {
+      "name": "pressure-stable",
+      "outline_segments": { "min": 22, "max": 22 },
+      "chord_length_ceiling": 13.421953281983592,
+      "contour_count": 1,
+      "serialized_frame_bytes": 1832,
+      "transport_hash": "0xe651577628bfb149"
+    }
+  ]
+}

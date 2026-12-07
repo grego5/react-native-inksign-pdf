@@ -1,0 +1,118 @@
+{
+  "name": "PDFium",
+  "version": "160.0.8193.0",
+  "upstream": {
+    "repository": "https://pdfium.googlesource.com/pdfium",
+    "branch": "chromium/8193",
+    "commit": "ae33e57aff13857a4dd73b4bf59d399ab6d51da7",
+    "publicHeaders": [
+      "fpdfview.h",
+      "fpdf_text.h",
+      "fpdf_edit.h",
+      "fpdf_ppo.h",
+      "fpdf_save.h"
+    ],
+    "requiredSymbols": [
+      "FPDF_InitLibraryWithConfig",
+      "FPDF_DestroyLibrary",
+      "FPDFText_LoadPage",
+      "FPDFPage_New",
+      "FPDF_ImportPagesByIndex",
+      "FPDFPage_Delete",
+      "FPDF_MovePages",
+      "FPDFPageObj_NewImageObj",
+      "FPDFImageObj_LoadJpegFileInline",
+      "FPDFImageObj_SetMatrix",
+      "FPDFImageObj_SetBitmap",
+      "FPDFPageObj_NewTextObj",
+      "FPDFText_SetText",
+      "FPDFPageObj_TransformF",
+      "FPDFPage_InsertObject",
+      "FPDFPage_GenerateContent",
+      "FPDF_SaveAsCopy"
+    ],
+    "license": "BSD-3-Clause"
+  },
+  "buildWorkflow": {
+    "repository": "https://github.com/bblanchon/pdfium-binaries",
+    "releaseCommit": "02feff9f75486f5caac18147db45087b6ffbbec6",
+    "script": "build.sh",
+    "staticBuildType": "static",
+    "staticArguments": "./build.sh -b chromium/8193 -s android <abi>",
+    "androidNdk": "27.1.12297006",
+    "staticGnArguments": [
+      "pdf_is_complete_lib = true",
+      "use_custom_libcxx = false"
+    ],
+    "staticBuildNote": "The repository workflow builds from the pinned upstream PDFium source using bblanchon/pdfium-binaries build tooling. Android GN uses the installed NDK through the repository's toolchain-root override. Only final release assets are distributed.",
+    "androidGnArguments": [
+      "libyuv_use_sme = false"
+    ]
+  },
+  "distribution": {
+    "staticRelease": {
+      "repository": "https://github.com/grego5/react-native-inksign-pdf",
+      "tag": "pdfium-160.0.8193.0-static",
+      "androidAsset": "160.0.8193.0-android-static.zip",
+      "checksumsAsset": "SHA256SUMS-ANDROID",
+      "status": "published; archive structure and symbols validated in CI",
+      "androidAssetBytes": 27762109,
+      "androidAssetSha256": "4eb6eaadb82193917f9277ac0816f3a86dc8f4b4a8e6ccc922c496a7e0ab53e4",
+      "appleAsset": "PDFium-static-160.0.8193.0.xcframework.tar.gz",
+      "appleAssetBytes": 350203119,
+      "appleAssetSha256": "9f42336d061a2f77f3bdf1c1529f53922313a069772f3991a475df10ef942561",
+      "checksumsAssetBytes": 98,
+      "checksumsAssetSha256": "52b3334b26e74ce2bcf04979b4ca9f8ebfbdfda4a222b7170c11dff0993b27d8",
+      "artifacts": [
+        {
+          "target": "android",
+          "buildType": "static",
+          "abi": "arm64-v8a",
+          "architecture": "AARCH64",
+          "packagedLibrary": "android/build/pdfium/arm64-v8a/libpdfium.a",
+          "packagedLibraryBytes": 46384808,
+          "packagedLibrarySha256": "c4ce62e0625793ef037cd25376183826745ad32904e22a60c353c5d31ca91d83",
+          "expectedElfMachine": "AARCH64"
+        },
+        {
+          "target": "android",
+          "buildType": "static",
+          "abi": "x86_64",
+          "architecture": "X86_64",
+          "packagedLibrary": "android/build/pdfium/x86_64/libpdfium.a",
+          "packagedLibraryBytes": 46796146,
+          "packagedLibrarySha256": "dfaef868f0752598bea161cb48c7259c2af9cef20327376801f8bce5d1515e94",
+          "expectedElfMachine": "X86_64"
+        }
+      ]
+    }
+  },
+  "candidateEvaluation": [
+    {
+      "candidate": "Official PDFium source checkout",
+      "decision": "rejected",
+      "reason": "Reproducible source, but its Chromium/depot_tools closure would make this package responsible for building and maintaining every mobile toolchain slice."
+    },
+    {
+      "candidate": "bblanchon/pdfium-binaries",
+      "decision": "selected",
+      "reason": "Its pinned scripts and patches provide a reproducible Android static build from upstream PDFium source, including public headers and license staging."
+    },
+    {
+      "candidate": "Android PdfRenderer",
+      "decision": "rejected",
+      "reason": "Android PdfRenderer does not provide the page mutation and vector assembly APIs required by this package. iOS uses PDFKit and Core Graphics."
+    }
+  ],
+  "sizeImpact": {
+    "baseline": "Static archive sizes; final linked module size depends on retained code and stripping.",
+    "androidReleaseAbi": {
+      "abi": "arm64-v8a",
+      "incrementalBytes": 46384808
+    },
+    "androidX86_64": {
+      "abi": "x86_64",
+      "incrementalBytes": 46796146
+    }
+  }
+}
