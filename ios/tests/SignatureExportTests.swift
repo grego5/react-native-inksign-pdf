@@ -178,8 +178,11 @@ final class SignatureExportTests: XCTestCase, InkSignViewTestSupport {
         let reference = self.referenceImage(text: [], drawing: drawing, geometry: geometry)
         let exported = page.thumbnail(of: geometry.displaySize, for: .cropBox)
         let black: (UInt8, UInt8, UInt8) -> Bool = { $0 < 60 && $1 < 60 && $2 < 60 }
-        self.assertBounds(try self.colorBounds(exported, matches: black),
-                          equals: try self.colorBounds(reference, matches: black), tolerance: 2)
+        let exportedInk = try self.colorMask(exported, matches: black)
+        let referenceInk = try self.colorMask(reference, matches: black)
+        self.assertBounds(try self.colorBounds(exportedInk),
+                          equals: try self.colorBounds(referenceInk), tolerance: 2)
+        self.assertSameShape(exportedInk, referenceInk)
         let pdfAttachment = XCTAttachment(data: try Data(contentsOf: url),
                                           uniformTypeIdentifier: "com.adobe.pdf")
         pdfAttachment.name = "finalized-signature-workflow.pdf"
@@ -294,6 +297,93 @@ final class SignatureExportTests: XCTestCase, InkSignViewTestSupport {
     }
   }
 
+  func testPathAdapterPacksCubicAndQuadraticEndPointFirst() throws {
+    let shape = CGMutablePath()
+    shape.move(to: CGPoint(x: 100, y: 300))
+    shape.addCurve(to: CGPoint(x: 300, y: 300),
+                   control1: CGPoint(x: 140, y: 120), control2: CGPoint(x: 260, y: 480))
+    shape.addQuadCurve(to: CGPoint(x: 300, y: 500), control: CGPoint(x: 420, y: 400))
+    shape.addLine(to: CGPoint(x: 100, y: 500))
+    shape.closeSubpath()
+    let path = InkSignPdfPdfiumExportPath()
+    path.color = 0xff000000
+    InkSignPdfPdfiumExporter.appendCommands(of: shape, to: path)
+
+    XCTAssertEqual(path.commandTypes.map(\.intValue), [0, 2, 2, 1, 3])
+    let expected: [Double] = [
+      100, 300, 0, 0, 0, 0,
+      300, 300, 140, 120, 260, 480,
+      // Quadratic from (300, 300) via (420, 400), degree-elevated to a cubic.
+      300, 500, 380, 300 + 200.0 / 3, 380, 500 - 200.0 / 3,
+      100, 500, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0,
+    ]
+    let packed = path.coordinates.map(\.doubleValue)
+    XCTAssertEqual(packed.count, expected.count)
+    for (actual, value) in zip(packed, expected) {
+      XCTAssertEqual(actual, value, accuracy: 0.001)
+    }
+
+    let sourceURL = temporaryPDFURL("path-order-source")
+    defer { try? FileManager.default.removeItem(at: sourceURL) }
+    // Blank page: only the exported contour can match the ink color.
+    try writeBlankSource(to: sourceURL, mediaBox: CGRect(x: 0, y: 0, width: 612, height: 792))
+    let source = try Data(contentsOf: sourceURL)
+    let pages = try InkSignPdfPdfiumBackend.inspect(data: source)
+    func rendered(_ path: InkSignPdfPdfiumExportPath) throws -> UIImage {
+      let output = try InkSignPdfPdfiumBackend.write(
+        data: source, pages: pages, rotations: [NSNumber(value: pages[0].rotation)],
+        paths: [path], lines: [], fonts: [])
+      let page = try XCTUnwrap(PDFDocument(data: output)?.page(at: 0))
+      return page.thumbnail(of: geometry(of: page).displaySize, for: .cropBox)
+    }
+    let page = try XCTUnwrap(PDFDocument(data: source)?.page(at: 0))
+    let layout = geometry(of: page)
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    let reference = UIGraphicsImageRenderer(size: layout.displaySize, format: format).image {
+      let context = $0.cgContext
+      context.setFillColor(UIColor.white.cgColor)
+      context.fill(CGRect(origin: .zero, size: layout.displaySize))
+      context.concatenate(layout.canonicalToDisplayTransform)
+      context.setFillColor(UIColor.black.cgColor)
+      context.addPath(shape)
+      context.fillPath()
+    }
+    let black: (UInt8, UInt8, UInt8) -> Bool = { $0 < 60 && $1 < 60 && $2 < 60 }
+    let referenceInk = try colorMask(reference, matches: black)
+    let correct = shapeMismatch(try colorMask(try rendered(path), matches: black), referenceInk)
+    XCTAssertGreaterThan(correct.total, 0)
+    XCTAssertFalse(contourDiffers(correct), "Endpoint-first contour must match: \(correct)")
+
+    // The pre-fix packing (control points first) must be caught by the shape check.
+    let swapped = InkSignPdfPdfiumExportPath()
+    swapped.color = 0xff000000
+    swapped.move(to: CGPoint(x: 100, y: 300))
+    swapped.cubic(to: CGPoint(x: 140, y: 120), control1: CGPoint(x: 260, y: 480),
+                  control2: CGPoint(x: 300, y: 300))
+    swapped.cubic(to: CGPoint(x: 380, y: 300 + 200.0 / 3), control1: CGPoint(x: 380, y: 500 - 200.0 / 3),
+                  control2: CGPoint(x: 300, y: 500))
+    swapped.line(to: CGPoint(x: 100, y: 500))
+    swapped.close()
+    let mismatch = shapeMismatch(try colorMask(try rendered(swapped), matches: black), referenceInk)
+    XCTAssertTrue(contourDiffers(mismatch), "Control-point-first contour must not match: \(mismatch)")
+  }
+
+  private func geometry(of page: PDFPage) -> PageGeometry {
+    PageGeometry(mediaBox: page.bounds(for: .mediaBox), rotation: page.rotation,
+                 visibleBox: page.bounds(for: .cropBox).intersection(page.bounds(for: .mediaBox)))
+  }
+
+  private func writeBlankSource(to url: URL, mediaBox: CGRect) throws {
+    var bounds = mediaBox
+    let consumer = try XCTUnwrap(CGDataConsumer(url: url as CFURL))
+    let context = try XCTUnwrap(CGContext(consumer: consumer, mediaBox: &bounds, nil))
+    context.beginPDFPage(nil)
+    context.endPDFPage()
+    context.closePDF()
+  }
+
   private func writeVectorSource(to url: URL, mediaBox: CGRect) throws {
     var bounds = mediaBox
     let consumer = try XCTUnwrap(CGDataConsumer(url: url as CFURL))
@@ -400,8 +490,16 @@ final class SignatureExportTests: XCTestCase, InkSignViewTestSupport {
     }
   }
 
-  private func colorBounds(_ image: UIImage,
-                           matches: (UInt8, UInt8, UInt8) -> Bool) throws -> CGRect {
+  private struct ColorMask {
+    let width: Int, height: Int
+    let pixels: [Bool]
+    func contains(_ x: Int, _ y: Int) -> Bool {
+      x >= 0 && y >= 0 && x < width && y < height && pixels[y * width + x]
+    }
+  }
+
+  private func colorMask(_ image: UIImage,
+                         matches: (UInt8, UInt8, UInt8) -> Bool) throws -> ColorMask {
     let raster = try XCTUnwrap(image.cgImage)
     let width = Int(image.size.width.rounded()), height = Int(image.size.height.rounded())
     var bytes = [UInt8](repeating: 0, count: width * height * 4)
@@ -412,14 +510,24 @@ final class SignatureExportTests: XCTestCase, InkSignViewTestSupport {
           CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue))
       context.draw(raster, in: CGRect(x: 0, y: 0, width: width, height: height))
     }
-    var left = width, top = height, right = -1, bottom = -1
-    for y in 0..<height {
-      for x in 0..<width {
-        let index = (y * width + x) * 4
-        if bytes[index + 3] > 0 && matches(bytes[index], bytes[index + 1], bytes[index + 2]) {
-          left = min(left, x); top = min(top, y)
-          right = max(right, x); bottom = max(bottom, y)
-        }
+    let pixels = (0..<(width * height)).map { pixel in
+      let index = pixel * 4
+      return bytes[index + 3] > 0 && matches(bytes[index], bytes[index + 1], bytes[index + 2])
+    }
+    return ColorMask(width: width, height: height, pixels: pixels)
+  }
+
+  private func colorBounds(_ image: UIImage,
+                           matches: (UInt8, UInt8, UInt8) -> Bool) throws -> CGRect {
+    try colorBounds(try colorMask(image, matches: matches))
+  }
+
+  private func colorBounds(_ mask: ColorMask) throws -> CGRect {
+    var left = mask.width, top = mask.height, right = -1, bottom = -1
+    for y in 0..<mask.height {
+      for x in 0..<mask.width where mask.contains(x, y) {
+        left = min(left, x); top = min(top, y)
+        right = max(right, x); bottom = max(bottom, y)
       }
     }
     guard right >= left, bottom >= top else {
@@ -427,6 +535,43 @@ final class SignatureExportTests: XCTestCase, InkSignViewTestSupport {
       throw InkSignPdfPdfiumExporterError.invalidOutput("Missing rendered fixture color")
     }
     return CGRect(x: left, y: top, width: right - left + 1, height: bottom - top + 1)
+  }
+
+  /// Counts matching pixels in either mask with no matching neighbour within 1 px in the
+  /// other; `total` is the expected mask's matching pixel count.
+  private func shapeMismatch(_ lhs: ColorMask, _ rhs: ColorMask)
+    -> (extra: Int, missing: Int, total: Int) {
+    XCTAssertEqual(lhs.width, rhs.width)
+    XCTAssertEqual(lhs.height, rhs.height)
+    func strays(_ source: ColorMask, _ other: ColorMask) -> (stray: Int, total: Int) {
+      var stray = 0, total = 0
+      for y in 0..<source.height {
+        for x in 0..<source.width where source.contains(x, y) {
+          total += 1
+          let near = (-1...1).contains { dy in (-1...1).contains { dx in other.contains(x + dx, y + dy) } }
+          if !near { stray += 1 }
+        }
+      }
+      return (stray, total)
+    }
+    let extra = strays(lhs, rhs), missing = strays(rhs, lhs)
+    return (extra.stray, missing.stray, missing.total)
+  }
+
+  /// Fails when the contours differ beyond 1 px anti-aliasing, so a contour with the right
+  /// bounds but wrong curves is still caught.
+  private func assertSameShape(_ actual: ColorMask, _ expected: ColorMask,
+                               file: StaticString = #filePath, line: UInt = #line) {
+    let mismatch = shapeMismatch(actual, expected)
+    XCTAssertGreaterThan(mismatch.total, 0, file: file, line: line)
+    XCTAssertFalse(contourDiffers(mismatch), "Exported ink contour differs: \(mismatch)",
+                   file: file, line: line)
+  }
+
+  /// One tolerance for every contour comparison: at most 1% (min 2 px) stray pixels each way.
+  private func contourDiffers(_ mismatch: (extra: Int, missing: Int, total: Int)) -> Bool {
+    let allowed = max(2, mismatch.total / 100)
+    return mismatch.extra > allowed || mismatch.missing > allowed
   }
 
   private func attach(_ image: UIImage, named name: String) {

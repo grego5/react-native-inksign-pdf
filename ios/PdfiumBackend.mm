@@ -164,11 +164,41 @@ std::vector<std::uint8_t> ownedBytes(NSData *data) {
 }
 @end
 
-@implementation InkSignPdfPdfiumExportPath
-- (instancetype)init {
-  if ((self = [super init])) { _commandTypes = @[]; _coordinates = @[]; }
-  return self;
+/// Bridge-only access to the packed buffers, consumed without NSNumber boxing.
+@interface InkSignPdfPdfiumExportPath ()
+- (const std::vector<std::int32_t> &)packedTypes;
+- (const std::vector<float> &)packedCoordinates;
+@end
+
+@implementation InkSignPdfPdfiumExportPath {
+  std::vector<std::int32_t> _types;
+  std::vector<float> _points;
 }
+- (void)append:(std::int32_t)type end:(CGPoint)end control1:(CGPoint)c1 control2:(CGPoint)c2 {
+  _types.push_back(type);
+  for (CGPoint point : {end, c1, c2}) {
+    _points.push_back(static_cast<float>(point.x));
+    _points.push_back(static_cast<float>(point.y));
+  }
+}
+- (void)moveTo:(CGPoint)point { [self append:0 end:point control1:CGPointZero control2:CGPointZero]; }
+- (void)lineTo:(CGPoint)point { [self append:1 end:point control1:CGPointZero control2:CGPointZero]; }
+- (void)cubicTo:(CGPoint)end control1:(CGPoint)control1 control2:(CGPoint)control2 {
+  [self append:2 end:end control1:control1 control2:control2];
+}
+- (void)close { [self append:3 end:CGPointZero control1:CGPointZero control2:CGPointZero]; }
+- (NSArray<NSNumber *> *)commandTypes {
+  NSMutableArray<NSNumber *> *result = [NSMutableArray arrayWithCapacity:_types.size()];
+  for (std::int32_t type : _types) [result addObject:@(type)];
+  return result;
+}
+- (NSArray<NSNumber *> *)coordinates {
+  NSMutableArray<NSNumber *> *result = [NSMutableArray arrayWithCapacity:_points.size()];
+  for (float value : _points) [result addObject:@(value)];
+  return result;
+}
+- (const std::vector<std::int32_t> &)packedTypes { return _types; }
+- (const std::vector<float> &)packedCoordinates { return _points; }
 @end
 
 @implementation InkSignPdfPdfiumBackend
@@ -226,14 +256,15 @@ std::vector<std::uint8_t> ownedBytes(NSData *data) {
       input.explicitFontSelections.push_back(1);
     }
     for (InkSignPdfPdfiumExportPath *path in paths) {
-      if (!indexFits(path.pageIndex) || path.commandTypes.count > maxIndex ||
-          path.coordinates.count != path.commandTypes.count * 6 ||
-          input.pathCommandTypes.size() + path.commandTypes.count > static_cast<std::size_t>(maxIndex))
+      const auto &types = [path packedTypes];
+      const auto &coordinates = [path packedCoordinates];
+      if (!indexFits(path.pageIndex) ||
+          input.pathCommandTypes.size() + types.size() > static_cast<std::size_t>(maxIndex))
         return invalid("Invalid export path buffers");
       input.pathPageIndices.push_back(static_cast<std::int32_t>(path.pageIndex));
       input.pathColors.push_back(static_cast<std::int32_t>(path.color));
-      for (NSNumber *type in path.commandTypes) input.pathCommandTypes.push_back(type.intValue);
-      for (NSNumber *value in path.coordinates) input.pathCoordinates.push_back(value.floatValue);
+      input.pathCommandTypes.insert(input.pathCommandTypes.end(), types.begin(), types.end());
+      input.pathCoordinates.insert(input.pathCoordinates.end(), coordinates.begin(), coordinates.end());
       input.pathCommandOffsets.push_back(static_cast<std::int32_t>(input.pathCommandTypes.size()));
     }
     auto utf16 = [](NSString *value) {

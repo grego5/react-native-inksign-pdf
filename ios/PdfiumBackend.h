@@ -42,9 +42,15 @@ NS_ASSUME_NONNULL_BEGIN
 @interface InkSignPdfPdfiumExportPath : NSObject
 @property(nonatomic) NSInteger pageIndex;
 @property(nonatomic) uint32_t color;
-@property(nonatomic, copy) NSArray<NSNumber *> *commandTypes;
-/// Six coordinates per command, matching the portable writer's path format.
-@property(nonatomic, copy) NSArray<NSNumber *> *coordinates;
+/// Packed writer commands, appended only through the builder methods below.
+@property(nonatomic, readonly) NSArray<NSNumber *> *commandTypes;
+/// Six coordinates per command: x, y, c1x, c1y, c2x, c2y (end point first).
+@property(nonatomic, readonly) NSArray<NSNumber *> *coordinates;
+- (void)moveTo:(CGPoint)point NS_SWIFT_NAME(move(to:));
+- (void)lineTo:(CGPoint)point NS_SWIFT_NAME(line(to:));
+- (void)cubicTo:(CGPoint)end control1:(CGPoint)control1 control2:(CGPoint)control2
+    NS_SWIFT_NAME(cubic(to:control1:control2:));
+- (void)close;
 @end
 
 @interface InkSignPdfPdfiumGlyph : NSObject

@@ -53,6 +53,10 @@ struct PdfiumPositionedLine final {
 struct PdfiumContentInput final {
   std::vector<std::int32_t> pageIndices, pageRotations;
   std::vector<double> pageDimensions;
+  /* Path commands: 0 move, 1 line, 2 cubic Bezier, 3 close. Each command owns
+   * six pathCoordinates in canonical page space: x, y, c1x, c1y, c2x, c2y, where
+   * (x, y) is the end point and c1/c2 are cubic control points; unused slots are 0.
+   */
   std::vector<std::int32_t> pathPageIndices, pathCommandOffsets, pathCommandTypes;
   std::vector<float> pathCoordinates;
   std::vector<std::int32_t> pathColors;

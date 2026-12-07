@@ -139,46 +139,40 @@ enum InkSignPdfPdfiumExporter {
     path.pageIndex = pageIndex
     path.color = 0xff000000 | (UInt32((red * 255).rounded()) << 16) |
       (UInt32((green * 255).rounded()) << 8) | UInt32((blue * 255).rounded())
-    var types: [NSNumber] = []
-    var coordinates: [NSNumber] = []
+    appendCommands(of: stroke.path, to: path)
+    return path
+  }
+
+  /// Appends `source` as writer commands; quadratics are degree-elevated to cubics.
+  static func appendCommands(of source: CGPath, to path: InkSignPdfPdfiumExportPath) {
     var current = CGPoint.zero
     var start = CGPoint.zero
-    func append(_ type: Int, _ points: [CGPoint]) {
-      types.append(NSNumber(value: type))
-      for index in 0..<3 {
-        let point = index < points.count ? points[index] : .zero
-        coordinates.append(NSNumber(value: Double(point.x)))
-        coordinates.append(NSNumber(value: Double(point.y)))
-      }
-    }
-    stroke.path.applyWithBlock { pointer in
+    source.applyWithBlock { pointer in
       let element = pointer.pointee
       switch element.type {
       case .moveToPoint:
         current = element.points[0]; start = current
-        append(0, [current])
+        path.move(to: current)
       case .addLineToPoint:
         current = element.points[0]
-        append(1, [current])
+        path.line(to: current)
       case .addQuadCurveToPoint:
         let control = element.points[0], end = element.points[1]
-        let first = CGPoint(x: current.x + (control.x - current.x) * 2 / 3,
-                            y: current.y + (control.y - current.y) * 2 / 3)
-        let second = CGPoint(x: end.x + (control.x - end.x) * 2 / 3,
-                             y: end.y + (control.y - end.y) * 2 / 3)
-        append(2, [first, second, end]); current = end
+        path.cubic(to: end,
+                   control1: CGPoint(x: current.x + (control.x - current.x) * 2 / 3,
+                                     y: current.y + (control.y - current.y) * 2 / 3),
+                   control2: CGPoint(x: end.x + (control.x - end.x) * 2 / 3,
+                                     y: end.y + (control.y - end.y) * 2 / 3))
+        current = end
       case .addCurveToPoint:
-        append(2, [element.points[0], element.points[1], element.points[2]])
+        path.cubic(to: element.points[2], control1: element.points[0], control2: element.points[1])
         current = element.points[2]
       case .closeSubpath:
-        append(3, []); current = start
+        path.close(); current = start
       @unknown default:
         break
       }
     }
-    path.commandTypes = types
-    path.coordinates = coordinates
-    return path
   }
 
   private static func sameRect(_ lhs: CGRect, _ rhs: CGRect) -> Bool {
